@@ -6,6 +6,7 @@ import {
   ChevronLeft, ChevronRight, Image as ImageIcon, Layers, Eye, Send, Radio,
   Maximize2, ArrowRight, ShieldCheck, Tag, Globe, Lock, Users, Flame
 } from 'lucide-react';
+import { playCameraShutterSound } from '../utils/soundEffects';
 
 export type StudioMode = 'camera' | 'photo-edit' | 'video-edit' | 'publish' | 'calling';
 export type CaptureMode = 'photo' | 'video' | 'call';
@@ -341,6 +342,7 @@ export const InstagramCameraStudio: React.FC<Props> = ({
     canvas.height = video.videoHeight || 720;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    playCameraShutterSound();
 
     if (facingMode === 'user') {
       ctx.translate(canvas.width, 0);

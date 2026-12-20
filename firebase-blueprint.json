@@ -199,12 +199,12 @@
     },
     "ContentReport": {
       "title": "ContentReport",
-      "description": "User safety report against inappropriate videos, livestreams, users, or messages.",
+      "description": "User safety report against inappropriate videos, livestreams, users, messages, replies, or groups.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "reporterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "targetType": { "type": "string", "enum": ["video", "short", "livestream", "user", "message"] },
+        "targetType": { "type": "string", "enum": ["video", "short", "livestream", "user", "message", "global_message", "reply", "group", "group_message"] },
         "targetId": { "type": "string", "maxLength": 128 },
         "reason": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["pending", "reviewed", "removed"] },
@@ -364,6 +364,173 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "messagingPrivacy", "allowUnsolicitedRequests", "showOnlineStatus", "showInGlobalFriends", "allowFriendRequests", "updatedAt"]
+    },
+    "UserIdRegistry": {
+      "title": "UserIdRegistry",
+      "description": "Immutable permanent User ID reservation enforcing uniqueness at database level.",
+      "type": "object",
+      "properties": {
+        "permanentId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["permanentId", "uid", "createdAt"]
+    },
+    "SanitizedPublicProfile": {
+      "title": "SanitizedPublicProfile",
+      "description": "Sanitized public profile for Global Friends search and community feed (never contains email or private PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "username": { "type": "string", "maxLength": 60 },
+        "country": { "type": "string", "maxLength": 80 },
+        "gender": { "type": "string", "enum": ["girls", "boys", "other"] },
+        "bio": { "type": "string", "maxLength": 500 },
+        "avatar": { "type": "string", "maxLength": 500 },
+        "preferredLanguage": { "type": "string", "maxLength": 16 },
+        "online": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userId", "profileId", "name", "username", "country", "updatedAt"]
+    },
+    "GlobalMessage": {
+      "title": "GlobalMessage",
+      "description": "International Global Friends community public message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clientMsgId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorProfileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorUsername": { "type": "string", "maxLength": 60 },
+        "authorAvatar": { "type": "string", "maxLength": 500 },
+        "authorCountry": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "maxLength": 16 },
+        "likesCount": { "type": "number" },
+        "replyCount": { "type": "number" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "clientMsgId", "authorUid", "authorProfileId", "authorName", "authorCountry", "text", "likesCount", "replyCount", "deleted", "createdAt", "updatedAt"]
+    },
+    "MessageReply": {
+      "title": "MessageReply",
+      "description": "Threaded reply directly referencing a Global Friends message or Group Chat message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clientMsgId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentType": { "type": "string", "enum": ["global", "group"] },
+        "parentMessageId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyPreview": { "type": "string", "maxLength": 240 },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorProfileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorUsername": { "type": "string", "maxLength": 60 },
+        "authorAvatar": { "type": "string", "maxLength": 500 },
+        "authorCountry": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "maxLength": 16 },
+        "likesCount": { "type": "number" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "clientMsgId", "parentType", "parentMessageId", "authorUid", "authorProfileId", "authorName", "authorCountry", "text", "likesCount", "deleted", "createdAt", "updatedAt"]
+    },
+    "GlobalGroup": {
+      "title": "GlobalGroup",
+      "description": "Public or private international community group chat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "avatar": { "type": "string", "maxLength": 500 },
+        "country": { "type": "string", "maxLength": 80 },
+        "language": { "type": "string", "maxLength": 24 },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByProfileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "memberCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "description", "country", "visibility", "createdByUid", "createdByProfileId", "memberCount", "createdAt", "updatedAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Authorized group membership record enforcing roles, mute state, and private group access.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "avatar": { "type": "string", "maxLength": 500 },
+        "country": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "moderator", "member"] },
+        "muted": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "groupId", "uid", "profileId", "name", "role", "muted", "joinedAt"]
+    },
+    "GroupMessage": {
+      "title": "GroupMessage",
+      "description": "Real-time message inside a public or private Global Friends group chat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clientMsgId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorProfileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorUsername": { "type": "string", "maxLength": 60 },
+        "authorAvatar": { "type": "string", "maxLength": 500 },
+        "authorCountry": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "maxLength": 16 },
+        "replyToMessageId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyPreview": { "type": "string", "maxLength": 240 },
+        "likesCount": { "type": "number" },
+        "replyCount": { "type": "number" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "clientMsgId", "groupId", "authorUid", "authorProfileId", "authorName", "authorCountry", "text", "likesCount", "replyCount", "deleted", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Real-time user notification for replies, reactions, group chats, and friend events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "maxLength": 100 },
+        "actorProfileId": { "type": "string", "maxLength": 32, "pattern": "^ORI-[0-9]{6,12}$" },
+        "type": { "type": "string", "enum": ["reply", "reaction", "like", "group_message", "group_invite", "friend_request", "system"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "body": { "type": "string", "maxLength": 300 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 64 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "actorUid", "actorName", "type", "title", "body", "read", "createdAt"]
     }
   },
   "firestore": {
@@ -378,6 +545,38 @@
     "/profiles/{userId}": {
       "schema": { "$ref": "#/entities/PublicProfile" },
       "description": "Public profile records for community discovery and matching."
+    },
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/SanitizedPublicProfile" },
+      "description": "Sanitized public profiles for international Global Friends search and display."
+    },
+    "/user_id_registry/{permanentId}": {
+      "schema": { "$ref": "#/entities/UserIdRegistry" },
+      "description": "Unique registry ensuring permanent User IDs cannot collide or be reassigned."
+    },
+    "/global_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/GlobalMessage" },
+      "description": "Shared Global Friends international community feed messages."
+    },
+    "/message_replies/{replyId}": {
+      "schema": { "$ref": "#/entities/MessageReply" },
+      "description": "Threaded replies underneath Global Friends or Group messages."
+    },
+    "/global_groups/{groupId}": {
+      "schema": { "$ref": "#/entities/GlobalGroup" },
+      "description": "Public and private international group chat rooms."
+    },
+    "/group_members/{memberDocId}": {
+      "schema": { "$ref": "#/entities/GroupMember" },
+      "description": "Group chat membership records with role and moderation flags."
+    },
+    "/group_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/GroupMessage" },
+      "description": "Messages posted inside Global Friends public/private group chats."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Real-time per-user notifications for replies, reactions, and groups."
     },
     "/wallets/{userId}": {
       "schema": { "$ref": "#/entities/WalletAccount" },

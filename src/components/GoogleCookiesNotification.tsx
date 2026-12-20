@@ -217,15 +217,6 @@ export const GoogleCookiesNotification: React.FC<GoogleCookiesNotificationProps>
                 <BookOpen className="w-3 h-3" />
                 <span>Read Guidelines</span>
               </button>
-              <a
-                href="/privacy-policy.html"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-semibold text-emerald-300 hover:text-white transition-colors"
-              >
-                <span>Privacy Policy</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
             </motion.div>
 
             {/* Accept & Decline Action Buttons */}

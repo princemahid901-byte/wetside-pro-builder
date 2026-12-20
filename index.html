@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,12 +11,78 @@
     <meta property="og:image" content="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg" />
     <link rel="icon" type="image/jpeg" href="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;family=Outfit:wght@400;500;600;700;800&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet" />
+    <style>
+      #real-banner-468x60 {
+        position: sticky;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        z-index: 35;
+        width: 100%;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        padding: 4px 8px;
+        box-sizing: border-box;
+        background: rgba(2, 6, 23, 0.96);
+        backdrop-filter: blur(8px);
+        overflow-x: auto;
+        min-height: 0;
+      }
+
+      #real-banner-468x60-inner {
+        width: 468px;
+        max-width: 100%;
+        min-height: 0;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+      }
+
+      #real-native-banner-wrap {
+        width: 100%;
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 12px;
+        box-sizing: border-box;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      #real-banner-468x60-inner iframe {
+        border: 0;
+        max-width: 100%;
+        display: block;
+      }
+    </style>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
-  <body class="bg-slate-950 text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] antialiased selection:bg-purple-600 selection:text-white min-h-screen">
-    <div id="root"></div>
+  <body class="bg-slate-950 text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] antialiased selection:bg-purple-600 selection:text-white min-h-screen flex flex-col">
+    <div id="root" class="flex-1 flex flex-col min-h-0"></div>
+
+    <div id="real-native-banner-wrap">
+      <script async fetchpriority="high" data-cfasync="false" src="https://brijmohan.org/21/143b2b998fa40cff85dacd40725db889"></script>
+      <div id="container-143b2b998fa40cff85dacd40725db889"></div>
+    </div>
+
+    <div id="real-banner-468x60">
+      <div id="real-banner-468x60-inner">
+        <script>
+          atOptions = {
+            'key' : '3c6c3861e33bf4c0bfd92f071dd9fe66',
+            'format' : 'iframe',
+            'height' : 60,
+            'width' : 468,
+            'params' : {}
+          };
+        </script>
+        <script data-cfasync="false" src="https://brijmohan.org/22/3c6c3861e33bf4c0bfd92f071dd9fe66"></script>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -755,9 +755,21 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
         {/* Footer: Optional Google Sign-In & Privacy Link */}
         <div className="pt-2 border-t border-slate-800/80 space-y-2">
           {firebaseUser ? (
-            <div className="flex items-center justify-center gap-2 text-xs text-emerald-300 font-semibold bg-emerald-950/40 border border-emerald-500/30 rounded-xl py-2 px-3">
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="truncate">Signed in as {firebaseUser.displayName || firebaseUser.email}</span>
+            <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30">
+              <div className="flex items-center gap-2 text-xs text-emerald-300 font-semibold min-w-0">
+                <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <span className="truncate block font-bold text-white">Google ID: {firebaseUser.email || firebaseUser.displayName}</span>
+                  <span className="text-[10px] text-purple-300 font-mono">Profile ID: {currentUserProfileId}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onGoogleSignIn}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-[10px] font-semibold text-slate-200 hover:text-white shrink-0"
+              >
+                Change Google ID
+              </button>
             </div>
           ) : (
             <button
@@ -772,7 +784,7 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
                 <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
                 <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
               </svg>
-              <span>{authLoading ? 'Connecting Google...' : 'Optional: Continue with Google'}</span>
+              <span>{authLoading ? 'Connecting Google...' : 'Continue with Google (গুগল আইডি দিয়ে সাইন ইন)'}</span>
             </button>
           )}
 
@@ -780,7 +792,7 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
             <span>Photo &amp; Video Private Messaging Supported</span>
             <div className="flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              {onOpenPrivacyPage ? (
+              {onOpenPrivacyPage && (
                 <button
                   type="button"
                   onClick={onOpenPrivacyPage}
@@ -788,15 +800,6 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
                 >
                   Privacy &amp; Google Cookies
                 </button>
-              ) : (
-                <a
-                  href="/privacy-policy.html"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-purple-300 hover:text-white hover:underline font-semibold"
-                >
-                  Privacy Policy
-                </a>
               )}
             </div>
           </div>

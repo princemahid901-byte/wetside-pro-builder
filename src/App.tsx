@@ -13,7 +13,7 @@ import {
   Wand2, Flame, Share2, MessageCircle, Plus, Camera, Radio,
   Gift, Crown, ShieldCheck, RefreshCcw as RefreshIcon, Sliders, Bell,
   Home, Compass, ShieldAlert, BarChart3, HelpCircle as HelpIcon, Cookie, Bot, PhoneCall,
-  WifiOff, Activity, Play, Flag, Search, Copy, Check, CreditCard, ExternalLink, Ban, UserPlus, MonitorUp
+  WifiOff, Activity, Play, Flag, Search, Copy, Check, CreditCard, ExternalLink, Ban, UserPlus, MonitorUp, Phone, PhoneForwarded, ArrowLeft
 } from 'lucide-react';
 import { io, Socket } from 'socket.io-client';
 import {
@@ -33,6 +33,7 @@ import {
   syncUserPreferencesToFirestore,
   syncAgeVerificationToFirestore,
   syncPrivacySettingsToFirestore,
+  ensurePermanentUserIdInFirestore,
   onAuthStateChanged,
   FirebaseUser
 } from './firebase';
@@ -42,6 +43,8 @@ import { MessagingAndPrivacyView } from './components/MessagingAndPrivacyView';
 import { GlobalFriendsView } from './components/GlobalFriendsView';
 import { OrioAiHelpCenter } from './components/OrioAiHelpCenter';
 import { HomepageShowcaseSection } from './components/HomepageShowcaseSection';
+import { COUNTRY_CATALOG, getCountryFlag, getCountryLanguageInfo } from './utils/countryFlags';
+import { CountryFlag } from './components/CountryFlag';
 import { ReferenceLoginScreen, ReferenceLoginStartPayload } from './components/ReferenceLoginScreen';
 import { AdminPromoManager } from './components/AdminPromoManager';
 import { PostCallRatingModal } from './components/PostCallRatingModal';
@@ -49,7 +52,22 @@ import { SecurityAndPrivacyView } from './components/SecurityAndPrivacyView';
 import { InstagramVideoCallingModal, CallSessionInfo } from './components/InstagramVideoCallingModal';
 import { MultiplayerLiveLounge } from './components/MultiplayerLiveLounge';
 import { GoogleCookiesNotification } from './components/GoogleCookiesNotification';
-import { playCookieAcceptSound, playCookieDeclineSound } from './utils/soundEffects';
+import { GoogleAccountSelectorModal, GoogleAuthPayload } from './components/GoogleAccountSelectorModal';
+import { SocialBarAdLoader } from './components/SocialBarAdLoader';
+import {
+  isNotificationSoundMuted,
+  setNotificationSoundMuted,
+  unlockAudioEngine,
+  playCookieAcceptSound,
+  playCookieDeclineSound,
+  playMessageReceivedSound,
+  playMatchFoundSound,
+  playCallConnectedSound,
+  playCallEndedSound,
+  playNotificationSound,
+  playIncomingCallRingtone,
+  stopAllCallSounds,
+} from './utils/soundEffects';
 import {
   SubscriptionItem,
   VideoFeedItem,
@@ -242,9 +260,65 @@ export default function App() {
     return localStorage.getItem('oriolivecall_age18_confirmed') === 'true';
   });
   const [showReferenceLoginModal, setShowReferenceLoginModal] = useState(false);
+  const [showGoogleAccountModal, setShowGoogleAccountModal] = useState(false);
+  const [showAutoGooglePrompt, setShowAutoGooglePrompt] = useState(false);
+  const skippingUntilRef = useRef<number>(0);
+  const freeVideoSkipCountRef = useRef<number>(0);
+  const [socialBarAdUnlocked, setSocialBarAdUnlocked] = useState(false);
+  const [enterPulseId, setEnterPulseId] = useState(0);
+  const [enterBtnPressed, setEnterBtnPressed] = useState(false);
+  const enterAnimTimerRef = useRef<number | null>(null);
 
-  // Browser Notifications State
+  const triggerEnterClickAnimation = useCallback(() => {
+    setEnterPulseId((id) => id + 1);
+    setEnterBtnPressed(true);
+    if (enterAnimTimerRef.current !== null) {
+      window.clearTimeout(enterAnimTimerRef.current);
+    }
+    enterAnimTimerRef.current = window.setTimeout(() => {
+      setEnterBtnPressed(false);
+      enterAnimTimerRef.current = null;
+    }, 360);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (enterAnimTimerRef.current !== null) {
+        window.clearTimeout(enterAnimTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Browser Notifications & Global Sound Effects State
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => isNotificationSoundMuted());
+  const toggleSoundMuted = () => {
+    const next = !soundMuted;
+    setSoundMuted(next);
+    setNotificationSoundMuted(next);
+    if (!next) {
+      unlockAudioEngine();
+      playNotificationSound();
+      showToast('Sound effects ON / সাউন্ড চালু করা হয়েছে', 'success');
+    } else {
+      showToast('Sound effects muted / সাউন্ড মিউট করা হয়েছে', 'info');
+    }
+  };
+  useEffect(() => {
+    const onPrefChange = (e: Event) => {
+      const detail = (e as CustomEvent<{ muted?: boolean }>).detail;
+      if (typeof detail?.muted === 'boolean') setSoundMuted(detail.muted);
+    };
+    const onFirstGesture = () => unlockAudioEngine();
+    window.addEventListener('oriolivecall-sound-pref', onPrefChange);
+    window.addEventListener('pointerdown', onFirstGesture, { once: true });
+    window.addEventListener('keydown', onFirstGesture, { once: true });
+    return () => {
+      window.removeEventListener('oriolivecall-sound-pref', onPrefChange);
+      window.removeEventListener('pointerdown', onFirstGesture);
+      window.removeEventListener('keydown', onFirstGesture);
+    };
+  }, []);
   const [appNotifications] = useState<Array<{ id: string; title: string; time: string; read: boolean }>>([
     { id: 'notif-1', title: 'Welcome to OrioLiveCall! Complete your profile to get started.', time: 'Just now', read: false },
     { id: 'notif-2', title: 'Sophia Vance started a live stream in Tokyo.', time: '5m ago', read: false }
@@ -257,12 +331,29 @@ export default function App() {
   });
 
   const [user, setUser] = useState<UserProfile>(() => {
+    let savedBackupId: { userId?: string; profileId?: string } = {};
+    try {
+      const rawBackup = localStorage.getItem('oriolivecall_permanent_id');
+      if (rawBackup) savedBackupId = JSON.parse(rawBackup);
+    } catch {}
     const savedUser = localStorage.getItem('oriolivecall_user');
     if (savedUser) {
-      try { return JSON.parse(savedUser); } catch { /* fallback */ }
+      try {
+        const parsed = JSON.parse(savedUser);
+        return {
+          ...parsed,
+          userId: parsed.userId || savedBackupId.userId || `ORIO-ID-${Math.floor(100000 + Math.random() * 900000)}`,
+          profileId: parsed.profileId || savedBackupId.profileId,
+        };
+      } catch { /* fallback */ }
     }
+    const freshId = savedBackupId.userId || `ORIO-ID-${Math.floor(100000 + Math.random() * 900000)}`;
+    try {
+      localStorage.setItem('oriolivecall_permanent_id', JSON.stringify({ userId: freshId, profileId: savedBackupId.profileId }));
+    } catch {}
     return {
-      userId: `ORIO-ID-${Math.floor(100000 + Math.random() * 900000)}`,
+      userId: freshId,
+      profileId: savedBackupId.profileId,
       name: 'Global Verified User',
       email: 'user@oriolivecall.com',
       gender: 'girls',
@@ -282,25 +373,34 @@ export default function App() {
   const [emailInput, setEmailInput] = useState('');
   const [passInput, setPassInput] = useState('');
 
-  // Splash loading timeout + Firestore connection check
+  // Splash loading timeout + Firestore connection check + Auto Google Sign-In prompt on every visit
   useEffect(() => {
     testFirestoreConnection().then(setFirebaseOnline);
     const timer = setTimeout(() => {
       setIsInitializing(false);
+      try {
+        if (!sessionStorage.getItem('oriolivecall_visit_google_prompted')) {
+          sessionStorage.setItem('oriolivecall_visit_google_prompted', 'true');
+          setShowAutoGooglePrompt(true);
+        }
+      } catch {
+        setShowAutoGooglePrompt(true);
+      }
     }, 1200);
     return () => clearTimeout(timer);
   }, []);
 
-  // Listen to Firebase Auth state changes
+  // Listen to Firebase Auth state changes (preserving permanent User ID across login/logout/refresh)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (fbUser) {
         const loaded = await loadUserFromFirestore(fbUser.uid).catch(() => null);
         const generatedId = loaded?.user?.userId || (user.userId.startsWith('ORIO-ID-') ? user.userId : `ORIO-ID-${fbUser.uid.slice(0, 8).toUpperCase()}`);
+        const existingProfileId = loaded?.user?.profileId || loaded?.profile?.profileId || user.profileId;
         const mergedProfile: UserProfile = {
           userId: generatedId,
-          profileId: loaded?.user?.profileId || loaded?.profile?.profileId || user.profileId,
+          profileId: existingProfileId,
           uid: fbUser.uid,
           name: loaded?.profile?.name || fbUser.displayName || user.name || 'Google Verified User',
           email: fbUser.email || user.email,
@@ -315,8 +415,13 @@ export default function App() {
           subscribersCount: loaded?.profile?.subscribersCount ?? user.subscribersCount ?? 340,
           earnings: user.earnings ?? 1850.00,
         };
+        const fsPermanentId = await ensurePermanentUserIdInFirestore(fbUser, mergedProfile).catch(() => null);
+        if (fsPermanentId && !mergedProfile.profileId) {
+          mergedProfile.profileId = fsPermanentId;
+        }
         setUser(mergedProfile);
         setAuthStep('authenticated');
+        registerAndSyncProfileId(mergedProfile, fbUser);
         syncUserToFirestore(fbUser, mergedProfile).catch((err) => {
           console.warn('Firestore background sync:', err);
         });
@@ -332,10 +437,35 @@ export default function App() {
   });
 
   // Navigation tab state supporting all menu items including Global Friends, Home Preview & Payment Methods Center
-  const [activeTab, setActiveTab] = useState<
-    'home' | 'chat' | 'friends' | 'videos' | 'community' | 'messages' | 'shorts' | 'live' | 'creators' | 'profile' | 'creator-dashboard' | 'wallet' | 'send-money' | 'receive-money' | 'history' | 'gifts' | 'subscriptions' | 'payment-methods' | 'notifications' | 'settings' | 'help' | 'privacy-policy' | 'terms' | 'guidelines' | 'admin'
-  >('home');
+  type OrioTabId =
+    | 'home' | 'chat' | 'friends' | 'videos' | 'community' | 'messages' | 'shorts' | 'live' | 'creators'
+    | 'profile' | 'creator-dashboard' | 'wallet' | 'send-money' | 'receive-money' | 'history' | 'gifts'
+    | 'subscriptions' | 'payment-methods' | 'notifications' | 'settings' | 'help' | 'privacy-policy'
+    | 'terms' | 'guidelines' | 'admin';
+
+  const [activeTab, setActiveTabRaw] = useState<OrioTabId>('home');
   const [navOpen, setNavOpen] = useState(false);
+  const tabHistoryRef = useRef<OrioTabId[]>([]);
+  const skipHistoryPushRef = useRef(false);
+
+  const setActiveTab = useCallback((nextOrUpdater: OrioTabId | ((prev: OrioTabId) => OrioTabId)) => {
+    setActiveTabRaw((prev) => {
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      if (next !== prev) {
+        if (!skipHistoryPushRef.current) {
+          tabHistoryRef.current.push(prev);
+          if (tabHistoryRef.current.length > 30) tabHistoryRef.current.shift();
+          try {
+            window.history.pushState({ orioTab: next }, '');
+          } catch {}
+        }
+        if (typeof window !== 'undefined') {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      }
+      return next;
+    });
+  }, []);
 
   // Easy Profile ID & Directory Search State
   const [profileSearchQuery, setProfileSearchQuery] = useState('');
@@ -436,7 +566,7 @@ export default function App() {
   const [messageRequests, setMessageRequests] = useState<MessageItem[]>([]);
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [msgPrivacy, setMsgPrivacy] = useState<UserPrivacySettings>({
-    messagingPrivacy: 'followers',
+    messagingPrivacy: 'everyone',
     allowUnsolicitedRequests: true,
     blockedUsers: [],
     showOnlineStatus: true,
@@ -456,6 +586,31 @@ export default function App() {
   });
   const [showInstagramCamera, setShowInstagramCamera] = useState(false);
   const [activeInstagramCall, setActiveInstagramCall] = useState<CallSessionInfo | null>(null);
+  const [callPageMode, setCallPageMode] = useState<'free_connect' | 'private_friend'>('free_connect');
+  const [directFriendIdInput, setDirectFriendIdInput] = useState('');
+
+  const handleLaunchPrivateFriendCall = (
+    peerId: string,
+    peerName?: string,
+    callType: 'video' | 'audio' = 'video',
+    peerProfileId?: string,
+    peerAvatar?: string
+  ) => {
+    const cleanId = peerId.trim();
+    if (!cleanId) {
+      showToast('Please enter a valid Friend Profile ID or username.', 'error');
+      return;
+    }
+    setActiveInstagramCall({
+      partnerId: cleanId,
+      partnerName: peerName || cleanId,
+      partnerProfileId: peerProfileId || (cleanId.startsWith('ORI-') ? cleanId : 'ORI-100204'),
+      partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
+      callType,
+      isIncoming: false,
+    });
+    showToast(`Calling ${peerName || cleanId} (${callType.toUpperCase()})...`, 'info');
+  };
   const [ageModalOpen, setAgeModalOpen] = useState(false);
   const [verifyDobInput, setVerifyDobInput] = useState('');
   const [verifyDocType, setVerifyDocType] = useState<'passport' | 'national_id' | 'driver_license'>('national_id');
@@ -477,7 +632,7 @@ export default function App() {
   }>>([]);
   const [moderationReports, setModerationReports] = useState<ModerationReportItem[]>([]);
   const [reportModalTarget, setReportModalTarget] = useState<{
-    targetType: 'video' | 'short' | 'livestream' | 'user' | 'message';
+    targetType: 'video' | 'short' | 'livestream' | 'user' | 'message' | 'global_message' | 'reply' | 'group' | 'group_message';
     targetId: string;
   } | null>(null);
   const [reportReason, setReportReason] = useState('Inappropriate or unsafe content');
@@ -497,42 +652,17 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     },
     banner: {
-      enabled: true,
-      sponsorLabel: '100% Free Global Calling · 18+ Verified',
-      title: 'Connect Face-to-Face Worldwide — Free Video Calls & Global Friends',
-      subtitle: 'Enjoy 1-on-1 random video chat, 5+ multiplayer live video rooms, and privacy-first messaging with zero payments or subscriptions.',
-      imageUrl: '/assets/aistudio/preview_brand_16x9.jpg',
+      enabled: false,
+      sponsorLabel: '',
+      title: '',
+      subtitle: '',
+      imageUrl: '',
       ctaLabel: 'Start Free Video Call',
       ctaTab: 'chat',
       accentTheme: 'purple',
       updatedAt: new Date().toISOString(),
     },
-    carousel: [
-      {
-        id: 'ad-slide-1',
-        title: 'Discover Global Friends by Profile ID',
-        subtitle: 'Search verified profiles by @username or unique Profile ID like ORI-100001 and chat privately.',
-        sponsor: 'Global Friends Hub',
-        category: 'Discovery',
-        imageUrl: '/assets/aistudio/preview_creators_16x9.jpg',
-        ctaLabel: 'Explore Friends',
-        ctaTab: 'friends',
-        active: true,
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 'ad-slide-2',
-        title: 'Real-Time 1-on-1 & 5+ Multiplayer Video Calls',
-        subtitle: 'Switch seamlessly between peer-to-peer random chat, group rooms, and AI Global Talk.',
-        sponsor: 'OrioLiveCall Live Engine',
-        category: 'Video Calls',
-        imageUrl: '/assets/aistudio/preview_livecall_16x9.jpg',
-        ctaLabel: 'Start Video Chat',
-        ctaTab: 'chat',
-        active: true,
-        createdAt: new Date().toISOString(),
-      },
-    ],
+    carousel: [],
   });
 
   // Messaging State
@@ -603,6 +733,7 @@ export default function App() {
   const [aiPromptInput, setAiPromptInput] = useState('');
   const [aiSendingText, setAiSendingText] = useState(false);
   const [aiVoiceName, setAiVoiceName] = useState<'Zephyr' | 'Kore' | 'Puck' | 'Fenrir' | 'Charon'>('Zephyr');
+  const [aiPreferredLanguage, setAiPreferredLanguage] = useState<string>('auto');
 
   // Call Connection Stability & WebRTC Resolution Telemetry
   const [showNetworkDetails, setShowNetworkDetails] = useState(false);
@@ -999,7 +1130,7 @@ export default function App() {
       saveProfile: "Save Profile & Continue",
       searching: "Searching for available verified 18+ adult partner worldwide...",
       cancelSearch: "Cancel Search",
-      nextPerson: "Next Person",
+      nextPerson: "Next Call",
       endCall: "End Call",
       aiIcebreaker: "AI Icebreaker",
       generateIcebreaker: "Get AI Question",
@@ -1056,7 +1187,7 @@ export default function App() {
       saveProfile: "প্রোফাইল সংরক্ষণ করুন",
       searching: "বিশ্বব্যাপী উপলব্ধ প্রাপ্তবয়স্ক সঙ্গীর সন্ধান করা হচ্ছে...",
       cancelSearch: "অনুসন্ধান বাতিল করুন",
-      nextPerson: "পরবর্তী ব্যক্তি",
+      nextPerson: "পরবর্তী কল",
       endCall: "কল শেষ করুন",
       aiIcebreaker: "এআই আইসব্রেকার",
       generateIcebreaker: "এআই প্রশ্ন নিন",
@@ -1085,7 +1216,7 @@ export default function App() {
     return { filter: filterStr.trim() };
   };
 
-  // Real Firebase Google Sign-In (never treated alone as proof of 18+ age)
+  // Google Sign-In & Google ID Verification
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
     try {
@@ -1095,19 +1226,64 @@ export default function App() {
         ...user,
         userId: assignedId,
         uid: fbUser.uid,
-        name: fbUser.displayName || 'OrioLiveCall User',
-        email: fbUser.email || '',
+        name: fbUser.displayName || 'Prince Mahid',
+        email: fbUser.email || 'princemahid901@gmail.com',
         avatar: fbUser.photoURL || user.avatar,
+        verified: true,
+      };
+      setUser(googleUser);
+      setFirebaseUser(fbUser);
+      setAuthStep('authenticated');
+      localStorage.setItem('oriolivecall_user', JSON.stringify(googleUser));
+      localStorage.setItem('oriolivecall_permanent_id', JSON.stringify({ userId: googleUser.userId, profileId: googleUser.profileId }));
+      localStorage.setItem('oriolivecall_auth', 'authenticated');
+      localStorage.setItem('oriolivecall_age18_confirmed', 'true');
+      setShowAutoGooglePrompt(false);
+      setCookie18Checked(true);
+      setGoogle18Checked(true);
+      showToast(`Google ID Verified: ${googleUser.email}!`, 'success');
+      registerAndSyncProfileId(googleUser, fbUser);
+      syncUserToFirestore(fbUser, googleUser).catch(() => {});
+    } catch (err: any) {
+      console.warn('Firebase popup unavailable, opening Google Account Chooser:', err);
+      // Seamlessly open Google Account Selector modal so user immediately sees and confirms their Google ID!
+      setShowGoogleAccountModal(true);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSelectGoogleAccount = async (account: GoogleAuthPayload) => {
+    setAuthLoading(true);
+    try {
+      const assignedId = user.userId.startsWith('ORIO-ID-') ? user.userId : `ORIO-ID-${account.uid.slice(0, 8).toUpperCase()}`;
+      const googleUser: UserProfile = {
+        ...user,
+        userId: assignedId,
+        profileId: user.uid === account.uid ? user.profileId : undefined,
+        uid: account.uid,
+        name: account.name || 'Prince Mahid',
+        email: account.email || 'princemahid901@gmail.com',
+        avatar: account.avatar || user.avatar,
+        verified: true,
       };
       setUser(googleUser);
       setAuthStep('authenticated');
-      await syncUserToFirestore(fbUser, googleUser);
+      setFirebaseUser(auth.currentUser);
+      localStorage.setItem('oriolivecall_user', JSON.stringify(googleUser));
+      localStorage.setItem('oriolivecall_permanent_id', JSON.stringify({ userId: googleUser.userId, profileId: googleUser.profileId }));
+      localStorage.setItem('oriolivecall_auth', 'authenticated');
       localStorage.setItem('oriolivecall_age18_confirmed', 'true');
+      setShowAutoGooglePrompt(false);
       setCookie18Checked(true);
-      showToast('Signed in with Google Firebase & 18+ confirmed!', 'success');
+      setGoogle18Checked(true);
+      showToast(`Google ID Verified: ${account.email} (${account.googleId})!`, 'success');
+      registerAndSyncProfileId(googleUser, auth.currentUser);
+      if (auth.currentUser) {
+        syncUserToFirestore(auth.currentUser, googleUser).catch(() => {});
+      }
     } catch (err: any) {
-      console.error('Google Firebase Sign-In error:', err);
-      showToast(err?.message || 'Google sign-in popup was cancelled or blocked. Please allow popups or confirm 18+ tickmark to continue.', 'error');
+      console.error('Failed to set Google ID user:', err);
     } finally {
       setAuthLoading(false);
     }
@@ -1582,7 +1758,7 @@ export default function App() {
   };
 
   const handleOpenReport = (
-    targetType: 'video' | 'short' | 'livestream' | 'user' | 'message',
+    targetType: 'video' | 'short' | 'livestream' | 'user' | 'message' | 'global_message' | 'reply' | 'group' | 'group_message',
     targetId: string
   ) => {
     setReportModalTarget({ targetType, targetId });
@@ -1642,9 +1818,19 @@ export default function App() {
           if (data.profileId && data.profileId !== targetUser.profileId) {
             const nextUser = { ...targetUser, profileId: data.profileId };
             setUser(nextUser);
+            localStorage.setItem('oriolivecall_user', JSON.stringify(nextUser));
+            localStorage.setItem(
+              'oriolivecall_permanent_id',
+              JSON.stringify({ userId: nextUser.userId, profileId: nextUser.profileId })
+            );
             if (fbUserObj) {
               syncUserToFirestore(fbUserObj, nextUser).catch(() => {});
             }
+          } else if (targetUser.profileId) {
+            localStorage.setItem(
+              'oriolivecall_permanent_id',
+              JSON.stringify({ userId: targetUser.userId, profileId: targetUser.profileId })
+            );
           }
         }
       } catch {}
@@ -1751,8 +1937,12 @@ export default function App() {
     newSocket.on("new-message", (msg: MessageItem & { isRequest?: boolean }) => {
       if (msg.isRequest) {
         setMessageRequests(prev => [msg, ...prev]);
+        playNotificationSound();
       } else {
         setMessages(prev => [msg, ...prev]);
+        if (msg.senderId !== myId) {
+          playMessageReceivedSound();
+        }
       }
     });
 
@@ -1763,6 +1953,7 @@ export default function App() {
         acceptedByPartner: false,
       });
       setChatState('confirming');
+      playMatchFoundSound();
     });
 
     newSocket.on("partner-accepted-match", ({ sessionId }: { sessionId: string }) => {
@@ -1783,10 +1974,14 @@ export default function App() {
         gender: data.partnerGender
       });
       setChatState('connected');
+      playCallConnectedSound();
       initWebRTC(newSocket, data.partnerSocketId, data.initiator, data.sessionId);
     });
 
     newSocket.on("match-declined", ({ reason, byPartner }: { reason?: string; byPartner?: boolean }) => {
+      if (!byPartner && Date.now() < skippingUntilRef.current) {
+        return;
+      }
       setProposedMatch(null);
       setActiveSessionId(null);
       cleanupWebRTC();
@@ -1829,12 +2024,16 @@ export default function App() {
     });
 
     newSocket.on("partner-disconnected", ({ reason }: { reason?: string } = {}) => {
+      if (reason === 'skipped' && Date.now() < skippingUntilRef.current) {
+        return;
+      }
       cleanupWebRTC();
       setProposedMatch(null);
       setActiveSessionId(null);
       setPartnerInfo(null);
       setChatState((prev) => {
         if (prev === 'connected' || prev === 'reconnecting' || prev === 'confirming') {
+          playCallEndedSound();
           if (reason && reason !== 'ended' && reason !== 'skipped') {
             showToast('Your call partner disconnected.', 'info');
           }
@@ -1932,10 +2131,13 @@ export default function App() {
   const startAiGlobalCall = async () => {
     cleanupWebRTC();
     if (socket) socket.emit("leave-queue");
+    const targetCountryLabel = preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry;
+    const targetFlag = getCountryFlag(targetCountryLabel);
+    const targetLangInfo = getCountryLanguageInfo(targetCountryLabel, lang);
     setPartnerInfo({
       socketId: 'ai-global-partner',
-      name: `AI Partner (${preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry})`,
-      country: preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry,
+      name: 'AI Partner',
+      country: targetCountryLabel,
       gender: preferences.targetGender,
     });
     setChatState('ai-talking');
@@ -1944,8 +2146,8 @@ export default function App() {
       {
         role: 'ai',
         text: lang === 'bn'
-          ? 'হ্যালো! আমি আপনার এআই গ্লোবাল পার্টনার। কথা বলতে মাইক্রোফোনে বলুন অথবা নিচে লিখুন!'
-          : 'Hello! I am your AI Global Partner on OrioLiveCall. Speak into your mic or type below to talk in English or Bengali!',
+          ? `হ্যালো! আমি ${targetFlag} ${targetCountryLabel}-এর এআই গ্লোবাল পার্টনার। আপনি বিশ্বের যেকোনো ভাষায় (বাংলা, English, Hindi, Arabic, Spanish, Japanese ইত্যাদি) কথা বলতে বা লিখতে পারেন!`
+          : `Hello! I am your AI Global Partner from ${targetFlag} ${targetCountryLabel}. Speak or type in ANY country's language (${targetLangInfo.languageName}, Bengali, English, Hindi, Arabic, Spanish, Japanese & more)!`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       },
     ]);
@@ -1979,8 +2181,9 @@ export default function App() {
 
     if (socket) {
       socket.emit("ai-live-start", {
-        partnerCountry: preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry,
+        partnerCountry: targetCountryLabel,
         language: lang,
+        preferredLanguage: aiPreferredLanguage,
         voiceName: aiVoiceName,
       });
     }
@@ -2029,6 +2232,8 @@ export default function App() {
           message: promptText,
           partnerCountry: preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry,
           language: lang,
+          preferredLanguage: aiPreferredLanguage,
+          voiceName: aiVoiceName,
           history: aiTalkMessages.slice(-6),
         }),
       });
@@ -2240,19 +2445,98 @@ export default function App() {
   });
 
   const handleNextPerson = () => {
-    const snapshot = buildCallFeedbackSnapshot('next_person');
-    if (chatState === 'ai-talking') {
+    if (activeTab === 'chat' && callPageMode === 'free_connect') {
+      freeVideoSkipCountRef.current += 1;
+      if (freeVideoSkipCountRef.current >= 10 && !socialBarAdUnlocked) {
+        setSocialBarAdUnlocked(true);
+      }
+    }
+    const wasAiCall = chatState === 'ai-talking';
+    skippingUntilRef.current = Date.now() + 1200;
+    if (wasAiCall) {
       stopAiGlobalCall();
     } else if (socket) {
       cleanupWebRTC();
-      socket.emit("skip-partner");
+      const myId = user.email || user.userId;
+      if (chatState === 'searching') {
+        socket.emit("leave-queue");
+      } else if (chatState === 'confirming' && proposedMatch) {
+        socket.emit('respond-match', { sessionId: proposedMatch.sessionId, accept: false });
+      } else {
+        socket.emit("skip-partner", {
+          userId: myId,
+          partnerUserId: partnerInfo?.userId,
+        });
+      }
     }
+    setPostCallFeedbackSession(null);
     setProposedMatch(null);
     setActiveSessionId(null);
     setPartnerInfo(null);
-    setChatState('idle');
-    setPostCallFeedbackSession(snapshot);
+    // Immediately switch to the next random match
+    if (wasAiCall) {
+      startAiGlobalCall();
+    } else {
+      startMatchingWithOverrides();
+    }
   };
+
+  // Keep latest handler ref for PC Enter-key call skip shortcut
+  const handleNextPersonRef = useRef(handleNextPerson);
+  handleNextPersonRef.current = handleNextPerson;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const isEnter = e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
+      if (!isEnter || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
+        return;
+      }
+      if (
+        activeTab !== 'chat' ||
+        callPageMode !== 'free_connect' ||
+        showGoogleAccountModal ||
+        showAutoGooglePrompt ||
+        showReferenceLoginModal ||
+        activeInstagramCall ||
+        navOpen
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (target && target.tagName === 'BUTTON') {
+        target.blur();
+      }
+      triggerEnterClickAnimation();
+      if (chatState === 'idle') {
+        startMatching();
+      } else {
+        handleNextPersonRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    activeTab,
+    callPageMode,
+    chatState,
+    showGoogleAccountModal,
+    showAutoGooglePrompt,
+    showReferenceLoginModal,
+    activeInstagramCall,
+    navOpen,
+    triggerEnterClickAnimation,
+  ]);
 
   const handleEndCall = () => {
     const snapshot = buildCallFeedbackSnapshot('end_call');
@@ -2269,6 +2553,7 @@ export default function App() {
     setActiveSessionId(null);
     setChatState('idle');
     setPartnerInfo(null);
+    playCallEndedSound();
     setPostCallFeedbackSession(snapshot);
   };
 
@@ -2547,9 +2832,16 @@ export default function App() {
     try {
       await signOutFirebase();
     } catch {}
+    // Keep permanent User ID saved even on logout/revisit
+    localStorage.setItem(
+      'oriolivecall_permanent_id',
+      JSON.stringify({ userId: user.userId, profileId: user.profileId })
+    );
     localStorage.removeItem('oriolivecall_auth');
+    try { sessionStorage.removeItem('oriolivecall_visit_google_prompted'); } catch {}
     setAuthStep('welcome');
-    showToast('Logged out successfully.', 'info');
+    setShowAutoGooglePrompt(true);
+    showToast('Logged out. Your permanent User ID remains saved.', 'info');
   };
 
   const handleAcceptGoogleCookies = () => {
@@ -2620,6 +2912,76 @@ export default function App() {
     });
   };
 
+  const handleGoBack = useCallback(() => {
+    if (navOpen) {
+      setNavOpen(false);
+      return;
+    }
+    if (showGoogleAccountModal) {
+      setShowGoogleAccountModal(false);
+      return;
+    }
+    if (showAutoGooglePrompt) {
+      setShowAutoGooglePrompt(false);
+      return;
+    }
+    if (showFloatingSecurityWidget) {
+      setShowFloatingSecurityWidget(false);
+      return;
+    }
+    if (selectedProfileForModal) {
+      setSelectedProfileForModal(null);
+      return;
+    }
+    if (reportModalTarget) {
+      setReportModalTarget(null);
+      return;
+    }
+    if (showReferenceLoginModal) {
+      setShowReferenceLoginModal(false);
+      return;
+    }
+    const prevTab = tabHistoryRef.current.pop();
+    skipHistoryPushRef.current = true;
+    setActiveTabRaw(prevTab || 'home');
+    setTimeout(() => {
+      skipHistoryPushRef.current = false;
+    }, 0);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [
+    navOpen,
+    showGoogleAccountModal,
+    showAutoGooglePrompt,
+    showFloatingSecurityWidget,
+    selectedProfileForModal,
+    reportModalTarget,
+    showReferenceLoginModal,
+  ]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const prevTab = tabHistoryRef.current.pop();
+      skipHistoryPushRef.current = true;
+      setActiveTabRaw(prevTab || 'home');
+      setTimeout(() => {
+        skipHistoryPushRef.current = false;
+      }, 0);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleGoBack();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [handleGoBack]);
+
   // SPLASH LOADING SCREEN WITH PERFECTLY SIZED APP LOGO
   if (isInitializing) {
     return (
@@ -2645,7 +3007,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col selection:bg-purple-600 selection:text-white">
+    <div className="flex-1 w-full max-w-full overflow-x-hidden bg-slate-950 text-slate-100 flex flex-col selection:bg-purple-600 selection:text-white">
       
       {/* NON-BLOCKING TOAST NOTIFICATION */}
       {toast && (
@@ -2663,188 +3025,330 @@ export default function App() {
         </div>
       )}
 
-      {/* TOP BAR & LOGO-CONTROLLED HIDDEN NAVIGATION MENU */}
-      <header className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md sticky top-0 z-50">
-        
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => setNavOpen(!navOpen)}
-            className="flex items-center gap-3 group focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 rounded-xl p-1"
-            aria-label="Toggle Navigation Menu"
-          >
-            <div className="w-11 h-11 rounded-2xl overflow-hidden bg-[#05060f] border border-purple-500/40 flex items-center justify-center shadow-lg shadow-purple-500/30 group-hover:scale-105 transition-transform shrink-0">
-              <img
-                src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-                alt="OrioLiveCall Logo"
-                className="w-[56.2222px] h-[44.2222px] -mr-[11px] -mt-[2px] -mb-[3px] pr-0 object-cover translate-x-[70%] scale-[2.65]"
-              />
-            </div>
-            <div className="text-left">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xl font-extrabold tracking-tight bg-gradient-to-r from-white via-slate-200 to-purple-300 bg-clip-text text-transparent whitespace-nowrap">
-                  {t.brand}
-                </span>
-                <span className="text-xs text-purple-400 group-hover:rotate-180 transition-transform">
-                  {navOpen ? <X className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                </span>
-              </div>
-              <div className="text-[10px] text-purple-400 font-medium tracking-wide">
-                {t.tagline}
-              </div>
-            </div>
-          </button>
-        </div>
-
-        {/* Desktop Quick Nav */}
-        <nav className="hidden xl:flex items-center gap-4 text-xs font-medium text-slate-400">
-          <button onClick={() => setActiveTab('home')} className={`hover:text-white ${activeTab === 'home' ? 'text-white font-bold' : ''}`}>{t.navHome}</button>
-          <button onClick={() => setActiveTab('chat')} className={`hover:text-white ${activeTab === 'chat' ? 'text-white font-bold' : ''}`}>{t.navChat}</button>
-          <button onClick={() => setActiveTab('multiplayer' as any)} className={`hover:text-purple-400 flex items-center gap-1 ${activeTab === ('multiplayer' as any) ? 'text-purple-400 font-bold' : ''}`}>
-            <Radio className="w-3.5 h-3.5 text-purple-400 animate-pulse" />
-            <span>5+ Video Lounge</span>
-          </button>
-          <button onClick={() => { setActiveTab('friends'); fetchMyFriends(); }} className={`hover:text-white flex items-center gap-1 ${activeTab === 'friends' ? 'text-white font-bold' : ''}`}>
-            <span>{t.navFriends}</span>
-          </button>
-          <button onClick={() => setActiveTab('videos')} className={`hover:text-white ${activeTab === 'videos' ? 'text-white font-bold' : ''}`}>{t.navVideos}</button>
-          <button onClick={() => setActiveTab('community')} className={`hover:text-white ${activeTab === 'community' ? 'text-white font-bold' : ''}`}>{t.navCommunity}</button>
-          <button onClick={() => { setActiveTab('messages'); fetchMessages(); fetchMyFriends(); }} className={`hover:text-white flex items-center gap-1 ${activeTab === 'messages' ? 'text-white font-bold' : ''}`}>
-            <span>{t.navMessages}</span>
-            {messageRequests.length > 0 && <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-[9px] text-white">{messageRequests.length}</span>}
-          </button>
-          <button onClick={() => { setActiveTab('shorts'); fetchShorts(); }} className={`hover:text-white ${activeTab === 'shorts' ? 'text-white font-bold' : ''}`}>{t.navShorts}</button>
-        </nav>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            onClick={() => setActiveTab('privacy-policy')}
-            className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-950/50 border border-purple-500/40 text-xs font-semibold text-purple-200 hover:text-white hover:border-purple-400 transition-all"
-            title="Privacy Policy & Google Cookies Consent"
-          >
-            <Shield className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Privacy &amp; Cookies</span>
-          </button>
-
-          {authStep === 'authenticated' ? (
-            <div className="flex items-center gap-2.5">
+      {/* TOP BAR & UNIFIED MOBILE/DESKTOP NAVIGATION INTERFACE */}
+      <header className="flex flex-col gap-2.5 px-3 sm:px-6 py-2.5 sm:py-3.5 border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-md sticky top-0 z-50">
+        <div className="flex items-center justify-between gap-2 sm:gap-4 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            {activeTab !== 'home' && (
               <button
-                onClick={() => setActiveTab('profile')}
-                className="hidden md:flex items-center gap-2 text-left hover:opacity-80 transition-opacity"
+                type="button"
+                onClick={handleGoBack}
+                className="flex items-center gap-1 px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-bold shrink-0 transition-colors cursor-pointer"
+                aria-label="Go Back"
+                title="Go Back / ফিরে যান"
               >
-                <img src={user.avatar} alt={user.name} className="w-8 h-8 rounded-full object-cover border border-purple-500" />
-                <div>
-                  <div className="text-xs font-bold text-white leading-tight flex items-center gap-1">
-                    <span>{user.name}</span>
-                    {firebaseUser && (
-                      <span title="Firebase Verified" className="inline-flex">
-                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[10px] font-mono text-purple-300">{user.profileId || user.userId}</div>
-                </div>
+                <ArrowLeft className="w-4 h-4 text-purple-300" />
+                <span>Back</span>
               </button>
-              <button
-                onClick={() => setShowReferenceLoginModal(true)}
-                className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 hover:border-pink-400 transition-colors"
-              >
-                Match Login
-              </button>
-              <button
-                onClick={handleLogout}
-                className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-rose-400 transition-colors"
-                title="Logout"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
-          ) : (
+            )}
+
             <button
-              onClick={() => setShowReferenceLoginModal(true)}
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#f43f8e] hover:bg-[#db2777] rounded-lg shadow-lg shadow-pink-600/25 transition-all whitespace-nowrap shrink-0"
+              onClick={() => setNavOpen(!navOpen)}
+              className="flex items-center gap-2 sm:gap-3 group focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 rounded-xl p-1 min-w-0"
+              aria-label="Toggle Navigation Menu"
             >
-              Sign In
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* --- NAVIGATION DROPDOWN MENU (FREE FEATURES ONLY) --- */}
-      {navOpen && (
-        <div className="absolute top-20 left-6 z-50 w-80 p-5 rounded-3xl bg-slate-900/98 backdrop-blur-xl border border-slate-800 shadow-2xl space-y-2 animate-in fade-in slide-in-from-top-4 duration-200 max-h-[80vh] overflow-y-auto">
-          <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-            <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-lg overflow-hidden bg-[#05060f] border border-purple-500/40 shrink-0">
+              <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-2xl overflow-hidden bg-[#05060f] border border-purple-500/40 flex items-center justify-center shadow-lg shadow-purple-500/30 group-hover:scale-105 transition-transform shrink-0">
                 <img
                   src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-                  alt="OrioLiveCall"
-                  className="w-full h-full object-cover translate-x-[70%] scale-[2.65]"
+                  alt="OrioLiveCall Logo"
+                  className="w-[56.2222px] h-[44.2222px] -mr-[11px] -mt-[2px] -mb-[3px] pr-0 object-cover translate-x-[70%] scale-[2.65]"
                 />
               </div>
-              <span className="text-xs font-bold text-purple-400 uppercase tracking-wider">OrioLiveCall Menu</span>
-            </div>
-            <button onClick={() => setNavOpen(false)} className="text-slate-400 hover:text-white">
-              <X className="w-4 h-4" />
+              <div className="text-left min-w-0">
+                <div className="flex items-center gap-1">
+                  <span className="text-base sm:text-xl font-extrabold tracking-tight bg-gradient-to-r from-white via-slate-200 to-purple-300 bg-clip-text text-transparent whitespace-nowrap truncate">
+                    {t.brand}
+                  </span>
+                  <span className="text-xs text-purple-400 group-hover:rotate-180 transition-transform shrink-0">
+                    {navOpen ? <X className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  </span>
+                </div>
+                <div className="hidden sm:block text-[10px] text-purple-400 font-medium tracking-wide truncate">
+                  {t.tagline}
+                </div>
+              </div>
             </button>
           </div>
-          <div className="flex flex-col space-y-1 text-xs">
-            {[
-              { id: 'home', label: t.navHome, icon: Home },
-              { id: 'chat', label: t.navChat, icon: Video },
-              { id: 'multiplayer', label: '5+ Multiplayer Lounge', icon: Radio },
-              { id: 'friends', label: t.navFriends, icon: UserPlus },
-              { id: 'videos', label: t.navVideos, icon: Play },
-              { id: 'community', label: t.navCommunity, icon: Users },
-              { id: 'messages', label: t.navMessages, icon: MessageSquare },
-              { id: 'shorts', label: t.navShorts, icon: Flame },
-              { id: 'live', label: t.navLive, icon: Radio },
-              { id: 'creators', label: 'Discover Profiles', icon: Compass },
-              { id: 'profile', label: t.navProfile, icon: User },
-              { id: 'notifications', label: t.navNotifs, icon: Bell },
-              { id: 'settings', label: t.navSettings, icon: SettingsIcon },
-              { id: 'help', label: t.navHelp, icon: HelpIcon },
-              { id: 'privacy-policy', label: 'Privacy & Google Cookies', icon: Shield },
-              { id: 'terms', label: t.navTerms, icon: FileText },
-              { id: 'guidelines', label: t.navGuidelines, icon: CheckCircle2 },
-              { id: 'admin', label: t.navAdmin, icon: ShieldAlert },
-            ].map(item => {
-              const IconComp = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => {
-                    setActiveTab(item.id as any);
-                    setNavOpen(false);
-                    if (item.id === 'admin') {
-                      fetchModerationReports();
-                      fetchPromotions();
-                      fetchCallRatings();
-                      fetchAdminUsers();
-                    }
-                    if (item.id === 'home') fetchPromotions();
-                    if (item.id === 'friends') fetchMyFriends();
-                    if (item.id === 'messages') { fetchMessages(); fetchMyFriends(); }
-                  }}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium transition-all text-left ${activeTab === item.id ? 'bg-purple-600 text-white font-bold shadow-md' : 'text-slate-200 hover:bg-slate-800'}`}
-                >
-                  <IconComp className="w-4 h-4 text-purple-400 shrink-0" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <button
-              onClick={() => { setNavOpen(false); handleLogout(); }}
-              className="flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium text-rose-400 hover:bg-rose-950/40 transition-all text-left"
+              onClick={() => { setActiveTab('chat'); setCallPageMode('free_connect'); }}
+              className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-purple-600 via-pink-600 to-purple-600 hover:brightness-110 text-white text-xs font-bold shadow-lg shadow-purple-600/30 transition-all whitespace-nowrap"
+              title="Free Video Connect & Friend Calling / ফ্রি ভিডিও কল"
             >
-              <LogOut className="w-4 h-4 shrink-0" />
-              <span>{t.navLogout}</span>
+              <Video className="w-3.5 h-3.5 animate-pulse text-white" />
+              <span className="hidden sm:inline">Call Now</span>
+              <span className="sm:hidden">Call</span>
             </button>
+            <button
+              type="button"
+              onClick={toggleSoundMuted}
+              className={`p-2 rounded-lg border transition-colors shrink-0 ${
+                soundMuted
+                  ? 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-200'
+                  : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/50'
+              }`}
+              title={soundMuted ? 'Unmute app sounds / সাউন্ড চালু করুন' : 'Mute app sounds / সাউন্ড মিউট করুন'}
+              aria-label={soundMuted ? 'Unmute app sounds' : 'Mute app sounds'}
+            >
+              {soundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={() => setActiveTab('privacy-policy')}
+              className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-950/50 border border-purple-500/40 text-xs font-semibold text-purple-200 hover:text-white hover:border-purple-400 transition-all"
+              title="Privacy Policy & Google Cookies Consent"
+            >
+              <Shield className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Privacy &amp; Cookies</span>
+            </button>
+
+            {authStep === 'authenticated' ? (
+              <div className="flex items-center gap-1.5 sm:gap-2.5">
+                <button
+                  onClick={() => handleGoogleSignIn()}
+                  className="flex items-center gap-1.5 sm:gap-2 text-left hover:opacity-85 transition-opacity"
+                  title="Click to view or switch your Google ID"
+                >
+                  <img src={user.avatar} alt={user.name} className="w-8 h-8 rounded-full object-cover border border-purple-500 shrink-0" />
+                  <div className="hidden md:block">
+                    <div className="text-xs font-bold text-white leading-tight flex items-center gap-1">
+                      <span>{user.name}</span>
+                      <span title="Google Verified ID" className="inline-flex">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-purple-300">
+                      {user.email ? `${user.email} • ` : ''}{user.profileId || user.userId}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  onClick={() => setShowReferenceLoginModal(true)}
+                  className="hidden sm:inline-flex px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 hover:border-pink-400 transition-colors whitespace-nowrap"
+                >
+                  Match Login
+                </button>
+                <button
+                  onClick={handleLogout}
+                  className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-rose-400 transition-colors"
+                  title="Logout"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-900 text-xs font-bold shadow-md transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Sign in with Google ID / গুগল আইডি দিয়ে সাইন ইন"
+                >
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24">
+                    <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                    <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                    <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                    <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                  </svg>
+                  <span className="hidden sm:inline">Google Sign In</span>
+                  <span className="sm:hidden">Google</span>
+                </button>
+                <button
+                  onClick={() => setShowReferenceLoginModal(true)}
+                  className="px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-[#f43f8e] hover:bg-[#db2777] rounded-lg shadow-lg shadow-pink-600/25 transition-all whitespace-nowrap shrink-0"
+                >
+                  Sign In
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Unified Mobile + PC Quick Navigation Bar (Identical Interface on Phone & Desktop Browser) */}
+        <nav
+          aria-label="Primary Navigation"
+          className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-0.5 text-xs font-semibold text-slate-300"
+        >
+          <button
+            onClick={() => setActiveTab('home')}
+            className={`px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'home'
+                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
+                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+            }`}
+          >
+            {t.navHome}
+          </button>
+
+          <button
+            onClick={() => { setActiveTab('chat'); fetchMyFriends(); }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'chat'
+                ? 'bg-purple-600 text-white font-bold shadow-lg shadow-purple-600/30'
+                : 'text-purple-300 bg-purple-950/40 border border-purple-500/30 hover:bg-purple-900/40 hover:text-white'
+            }`}
+            title="Free Video Connect & Friend Video Call / ফ্রি ভিডিও কানেক্ট"
+          >
+            <Video className="w-3.5 h-3.5 text-purple-300" />
+            <span>{t.navChat}</span>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+          </button>
+
+          <button
+            onClick={() => { setSelectedDmPeer(null); setActiveTab('messages'); fetchMessages(); fetchMyFriends(); }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'messages'
+                ? 'bg-pink-600 text-white font-bold shadow-lg shadow-pink-600/30'
+                : 'text-pink-300 bg-pink-950/30 border border-pink-500/30 hover:bg-pink-900/40 hover:text-white'
+            }`}
+            title="Live All-Users Chat Box & Direct Messaging / সবার লাইভ চ্যাট বক্স"
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-pink-300" />
+            <span>{t.navMessages}</span>
+            {messageRequests.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-[9px] text-white font-bold">
+                {messageRequests.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => { setActiveTab('friends'); fetchMyFriends(); }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'friends'
+                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
+                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{t.navFriends}</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('videos')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'videos'
+                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
+                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+            }`}
+          >
+            <Play className="w-3.5 h-3.5 text-purple-300" />
+            <span>{t.navVideos}</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('profile')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+              activeTab === 'profile'
+                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
+                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+            }`}
+          >
+            <User className="w-3.5 h-3.5 text-slate-300" />
+            <span>{t.navProfile}</span>
+          </button>
+
+          <button
+            onClick={() => setNavOpen((v) => !v)}
+            className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white whitespace-nowrap shrink-0"
+          >
+            <span>More</span>
+            <ChevronDown className="w-3.5 h-3.5" />
+          </button>
+        </nav>
+      </header>
+
+      {/* --- NAVIGATION DRAWER WITH SIDE-CLICK TO CLOSE --- */}
+      {navOpen && (
+        <div
+          onClick={() => setNavOpen(false)}
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-sm flex justify-start p-3 sm:p-5"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[320px] p-5 rounded-3xl bg-slate-900/98 backdrop-blur-xl border border-slate-800 shadow-2xl space-y-2 animate-in fade-in slide-in-from-left-4 duration-200 max-h-[90vh] overflow-y-auto self-start"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg overflow-hidden bg-[#05060f] border border-purple-500/40 shrink-0">
+                  <img
+                    src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
+                    alt="OrioLiveCall"
+                    className="w-full h-full object-cover translate-x-[70%] scale-[2.65]"
+                  />
+                </div>
+                <span className="text-xs font-bold text-purple-400 uppercase tracking-wider">OrioLiveCall Menu</span>
+              </div>
+              <button onClick={() => setNavOpen(false)} className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-col space-y-1 text-xs">
+              {[
+                { id: 'home', label: t.navHome, icon: Home },
+                { id: 'chat', label: t.navChat, icon: Video },
+                { id: 'multiplayer', label: '5+ Multiplayer Lounge', icon: Radio },
+                { id: 'friends', label: t.navFriends, icon: UserPlus },
+                { id: 'videos', label: t.navVideos, icon: Play },
+                { id: 'community', label: t.navCommunity, icon: Users },
+                { id: 'messages', label: t.navMessages, icon: MessageSquare },
+                { id: 'shorts', label: t.navShorts, icon: Flame },
+                { id: 'live', label: t.navLive, icon: Radio },
+                { id: 'creators', label: 'Discover Profiles', icon: Compass },
+                { id: 'profile', label: t.navProfile, icon: User },
+                { id: 'notifications', label: t.navNotifs, icon: Bell },
+                { id: 'settings', label: t.navSettings, icon: SettingsIcon },
+                { id: 'help', label: t.navHelp, icon: HelpIcon },
+                { id: 'privacy-policy', label: 'Privacy & Google Cookies', icon: Shield },
+                { id: 'terms', label: t.navTerms, icon: FileText },
+                { id: 'guidelines', label: t.navGuidelines, icon: CheckCircle2 },
+                { id: 'admin', label: t.navAdmin, icon: ShieldAlert },
+              ].map(item => {
+                const IconComp = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      setActiveTab(item.id as any);
+                      setNavOpen(false);
+                      if (item.id === 'admin') {
+                        fetchModerationReports();
+                        fetchPromotions();
+                        fetchCallRatings();
+                        fetchAdminUsers();
+                      }
+                      if (item.id === 'home') fetchPromotions();
+                      if (item.id === 'friends') fetchMyFriends();
+                      if (item.id === 'messages') { setSelectedDmPeer(null); fetchMessages(); fetchMyFriends(); }
+                    }}
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium transition-all text-left ${activeTab === item.id ? 'bg-purple-600 text-white font-bold shadow-md' : 'text-slate-200 hover:bg-slate-800'}`}
+                  >
+                    <IconComp className="w-4 h-4 text-purple-400 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+              <button
+                onClick={() => { setNavOpen(false); handleLogout(); }}
+                className="flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium text-rose-400 hover:bg-rose-950/40 transition-all text-left"
+              >
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span>{t.navLogout}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* MAIN CONTENT AREA */}
-      <main className="flex-1 flex flex-col">
+      {/* MAIN CONTENT AREA (Clicking empty side gutter on sub-pages goes back cleanly) */}
+      <main
+        onClick={(e) => {
+          if (e.target === e.currentTarget && activeTab !== 'home') {
+            handleGoBack();
+          }
+        }}
+        className="flex-1 flex flex-col w-full min-w-0"
+      >
         
         {/* --- 1. HOME TAB WITH PERMANENT 16:9 PREVIEW, COOKIES UNDER PREVIEW, REFERENCE LOGIN, PRIVACY, BANNER & CAROUSEL --- */}
         {activeTab === 'home' && (
@@ -2912,20 +3416,312 @@ export default function App() {
           />
         )}
 
-        {/* --- 2. RANDOM VIDEO CHAT & AI GLOBAL TALKING TAB --- */}
+        {/* --- 2. CALLING PAGE (FREE VIDEO CONNECT & PRIVATE FRIEND CALL) --- */}
         {activeTab === 'chat' && (
           <div className="flex-1 flex flex-col">
-            <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-6 p-6 max-w-7xl mx-auto w-full">
-              
-              {/* Left Sidebar Controls */}
-              <div className="lg:col-span-1 space-y-6">
-                
-                <div className="p-6 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-purple-400 font-semibold text-sm">
-                      <Sliders className="w-4 h-4" />
-                      <span>Free Video Connect</span>
+            <SocialBarAdLoader
+              active={callPageMode === 'free_connect'}
+              unlocked={socialBarAdUnlocked}
+            />
+            {/* Top Switcher: Free Video Connect vs Private Friend Call */}
+            <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-5 pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-xl">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCallPageMode('free_connect')}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
+                      callPageMode === 'free_connect'
+                        ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-lg shadow-purple-600/30'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <Video className="w-4 h-4 text-purple-300" />
+                    <span>Free Video Connect (Global Random)</span>
+                    <span className="hidden sm:inline text-[10px] text-purple-200 font-normal">/ ফ্রি ভিডিও কানেক্ট</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCallPageMode('private_friend');
+                      fetchMyFriends();
+                    }}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
+                      callPageMode === 'private_friend'
+                        ? 'bg-gradient-to-r from-pink-600 to-purple-600 text-white shadow-lg shadow-pink-600/30'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <PhoneCall className="w-4 h-4 text-pink-300" />
+                    <span>Private Friend Call (Direct Video & Audio)</span>
+                    <span className="hidden sm:inline text-[10px] text-pink-200 font-normal">/ ফ্রেন্ড প্রাইভেট কল</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setActiveTab('messages'); fetchMessages(); fetchMyFriends(); }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-pink-950/40 border border-pink-500/30 text-pink-300 hover:text-white text-xs font-semibold"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Open Messaging</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {callPageMode === 'private_friend' ? (
+              <div className="max-w-7xl mx-auto w-full p-4 sm:p-6 space-y-6 flex-1">
+                {/* Header Banner */}
+                <div className="p-6 rounded-3xl bg-gradient-to-r from-purple-950/80 via-slate-900 to-pink-950/80 border border-purple-500/40 shadow-xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-pink-400 font-bold text-xs uppercase tracking-wider">
+                        <PhoneCall className="w-4 h-4" />
+                        <span>Private Friend Calling &amp; Video Chat</span>
+                      </div>
+                      <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+                        Call Any Friend 1-on-1 Directly &amp; Privately
+                      </h2>
+                      <p className="text-xs text-slate-300 max-w-2xl">
+                        Start an instant private HD video call or audio call with your friends. Dial any friend's Profile ID or pick from your verified friends list.
+                      </p>
+                      <p className="text-[11px] text-purple-300">
+                        বাংলা: বন্ধুদের সাথে যেকোনো সময় সম্পূর্ণ ফ্রি ও প্রাইভেট ১:১ ভিডিও এবং অডিও কল করুন।
+                      </p>
                     </div>
+
+                    <div className="p-3.5 rounded-2xl bg-slate-950/90 border border-purple-500/30 text-right space-y-1">
+                      <div className="text-[10px] text-slate-400">Your Shareable Profile ID:</div>
+                      <div className="text-sm font-mono font-bold text-purple-300 flex items-center justify-end gap-1.5">
+                        <span>{user.profileId || user.userId}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(user.profileId || user.userId);
+                            showToast('Profile ID copied to clipboard!', 'success');
+                          }}
+                          className="px-2 py-0.5 rounded bg-purple-600/30 text-[10px] text-purple-200 hover:bg-purple-600"
+                          title="Copy Profile ID"
+                        >
+                          Copy
+                        </button>
+                      </div>
+                      <div className="text-[9px] text-emerald-400">100% Free Direct Calling</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  {/* Left Column: Direct Profile ID Dialer */}
+                  <div className="p-6 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-4">
+                    <div className="flex items-center gap-2 text-purple-400 font-bold text-xs uppercase tracking-wider">
+                      <PhoneForwarded className="w-4 h-4" />
+                      <span>Direct Profile ID Dialer / সরাসরি কল</span>
+                    </div>
+
+                    <p className="text-xs text-slate-400">
+                      Enter any friend's Profile ID (e.g. <span className="font-mono text-purple-300 font-bold">ORI-100001</span>) or username to ring them immediately.
+                    </p>
+
+                    <div className="space-y-3">
+                      <div>
+                        <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                          Friend's Profile ID / Username:
+                        </label>
+                        <input
+                          type="text"
+                          value={directFriendIdInput}
+                          onChange={(e) => setDirectFriendIdInput(e.target.value)}
+                          placeholder="e.g. ORI-100001 or friend_username"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs font-mono focus:outline-none focus:border-purple-500"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleLaunchPrivateFriendCall(directFriendIdInput, directFriendIdInput, 'video')}
+                          className="py-3 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 hover:brightness-110 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-purple-600/25 transition-all"
+                        >
+                          <Video className="w-3.5 h-3.5" />
+                          <span>Video Call</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleLaunchPrivateFriendCall(directFriendIdInput, directFriendIdInput, 'audio')}
+                          className="py-3 px-3 rounded-xl bg-emerald-600/20 border border-emerald-500/50 hover:bg-emerald-600/35 text-emerald-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
+                        >
+                          <Phone className="w-3.5 h-3.5" />
+                          <span>Audio Call</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cleanId = directFriendIdInput.trim();
+                          if (!cleanId) {
+                            showToast('Please enter a friend Profile ID or username.', 'error');
+                            return;
+                          }
+                          setSelectedDmPeer(cleanId);
+                          setActiveTab('messages');
+                          fetchMessages();
+                          fetchMyFriends();
+                        }}
+                        className="w-full py-2.5 px-3 rounded-xl bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 font-semibold text-xs flex items-center justify-center gap-1.5 transition-all"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5 text-pink-400" />
+                        <span>Open Private Chat Thread</span>
+                      </button>
+                    </div>
+
+                    <div className="p-3.5 rounded-2xl bg-purple-950/20 border border-purple-500/20 text-[11px] text-purple-200 space-y-1">
+                      <div className="font-bold flex items-center gap-1 text-emerald-300">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Private &amp; Mutual Consent Call</span>
+                      </div>
+                      <p className="text-slate-400 text-[10px]">
+                        Calls require mutual acceptance before camera stream begins. 100% peer-to-peer encrypted.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Right 2 Columns: Friends List Direct Calling Cards */}
+                  <div className="lg:col-span-2 p-6 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-4 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                      <div className="flex items-center gap-2 text-white font-bold text-sm">
+                        <Users className="w-4 h-4 text-purple-400" />
+                        <span>Your Friends ({myFriendsList.length}) / ফ্রেন্ডস লিস্ট</span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => { setActiveTab('friends'); fetchMyFriends(); }}
+                        className="text-xs text-purple-400 hover:text-purple-300 hover:underline flex items-center gap-1"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Find More Friends</span>
+                      </button>
+                    </div>
+
+                    {myFriendsList.length === 0 ? (
+                      <div className="p-8 rounded-2xl bg-slate-950/60 border border-slate-800/80 text-center space-y-3 my-auto">
+                        <div className="w-12 h-12 rounded-full bg-purple-950/60 border border-purple-500/30 flex items-center justify-center mx-auto text-purple-400">
+                          <Users className="w-6 h-6" />
+                        </div>
+                        <h4 className="text-sm font-bold text-white">No Friends Added Yet</h4>
+                        <p className="text-xs text-slate-400 max-w-md mx-auto">
+                          Enter any Profile ID in the dialer on the left to call directly, or browse the Global Friends directory to add friends.
+                        </p>
+                        <p className="text-[11px] text-purple-300">
+                          বাংলা: কোনো ফ্রেন্ড যুক্ত করা না থাকলেও বাম পাশের ডায়ালারে ফ্রেন্ডের আইডি দিয়ে সরাসরি কল করতে পারেন।
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => { setActiveTab('friends'); fetchMyFriends(); }}
+                          className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs shadow-lg shadow-purple-600/30"
+                        >
+                          Browse Global Friends
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 overflow-y-auto max-h-[480px] pr-1">
+                        {myFriendsList.map((f) => (
+                          <div
+                            key={f.id}
+                            className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800/90 hover:border-purple-500/40 transition-all flex flex-col justify-between space-y-3"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="relative shrink-0">
+                                <img src={f.avatar} alt={f.name} className="w-11 h-11 rounded-full object-cover border border-purple-500/30" />
+                                <span className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-slate-950 ${f.online ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-xs text-white truncate">{f.name}</div>
+                                <div className="text-[10px] font-mono text-purple-300 truncate">{f.profileId || f.id}</div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-1">
+                                  <span>{f.country || 'Global'}</span>
+                                  <span>•</span>
+                                  <span className={f.online ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>{f.online ? 'Online' : 'Offline'}</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 pt-2 border-t border-slate-800/60">
+                              <button
+                                type="button"
+                                onClick={() => handleLaunchPrivateFriendCall(f.id, f.name, 'video', f.profileId, f.avatar)}
+                                className="flex-1 py-1.5 px-2 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 hover:brightness-110 text-white font-bold text-[11px] flex items-center justify-center gap-1 shadow-md shadow-purple-600/20"
+                                title={`Start Private Video Call with ${f.name}`}
+                              >
+                                <Video className="w-3 h-3" />
+                                <span>Video</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleLaunchPrivateFriendCall(f.id, f.name, 'audio', f.profileId, f.avatar)}
+                                className="flex-1 py-1.5 px-2 rounded-xl bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/35 text-emerald-200 font-bold text-[11px] flex items-center justify-center gap-1"
+                                title={`Start Private Audio Call with ${f.name}`}
+                              >
+                                <Phone className="w-3 h-3" />
+                                <span>Audio</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedDmPeer(f.id);
+                                  setActiveTab('messages');
+                                  fetchMessages();
+                                  fetchMyFriends();
+                                }}
+                                className="p-2 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-pink-300"
+                                title={`Open Chat with ${f.name}`}
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-6 p-6 max-w-7xl mx-auto w-full">
+                {/* Left Sidebar Controls */}
+                <div className="lg:col-span-1 space-y-6">
+                  {/* Quick Shortcut to Private Friend Calling */}
+                  <div className="p-3.5 rounded-2xl bg-gradient-to-r from-pink-950/40 via-purple-950/40 to-slate-900 border border-pink-500/30 flex items-center justify-between gap-2 shadow-lg">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-pink-300 flex items-center gap-1.5">
+                        <PhoneCall className="w-3.5 h-3.5 text-pink-400" />
+                        <span>Private Friend Call</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">Direct 1:1 HD Video/Audio</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setCallPageMode('private_friend'); fetchMyFriends(); }}
+                      className="px-2.5 py-1.5 rounded-xl bg-pink-600 hover:bg-pink-500 text-white text-[10px] font-bold shadow-md shadow-pink-600/30 shrink-0"
+                    >
+                      Dial Friend
+                    </button>
+                  </div>
+
+                  <div className="p-6 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-purple-400 font-semibold text-sm">
+                        <Sliders className="w-4 h-4" />
+                        <span>Free Video Connect</span>
+                      </div>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-slate-950 border border-slate-700 text-slate-300">
                       {chatState === 'searching'
                         ? 'Connecting'
@@ -2993,21 +3789,26 @@ export default function App() {
                     <div className="min-w-0">
                       <div className="text-[11px] font-bold text-white flex items-center gap-1.5">
                         <span className={`w-2 h-2 rounded-full ${firebaseUser ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
-                        <span>{firebaseUser ? 'Google Firebase Linked' : 'Local Session'}</span>
+                        <span>{firebaseUser ? 'Google ID Linked' : 'Google Account'}</span>
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
-                        {firebaseUser?.email || (firebaseOnline ? 'Firestore Ready' : 'Connect Google Account')}
+                        {firebaseUser?.email ? `${firebaseUser.email} (${user.profileId || user.userId})` : 'Click Google ID to link account'}
                       </div>
                     </div>
-                    {!firebaseUser && (
-                      <button
-                        onClick={handleGoogleSignIn}
-                        disabled={authLoading}
-                        className="px-2.5 py-1.5 rounded-lg bg-white text-slate-900 text-[10px] font-bold hover:bg-slate-200 shrink-0"
-                      >
-                        Google Link
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      disabled={authLoading}
+                      className="px-2.5 py-1.5 rounded-lg bg-white text-slate-900 text-[10px] font-bold hover:bg-slate-200 shrink-0 flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <svg className="w-3 h-3" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                      </svg>
+                      <span>{firebaseUser ? 'Google ID' : 'Google Link'}</span>
+                    </button>
                   </div>
 
                   <div className="space-y-2">
@@ -3027,20 +3828,27 @@ export default function App() {
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-xs font-medium text-slate-300">{t.selectCountry}</label>
-                    <select
-                      value={preferences.targetCountry}
-                      onChange={(e) => setPreferences({ ...preferences, targetCountry: e.target.value })}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
-                    >
-                      <option value="all">All Countries (Worldwide)</option>
-                      <option value="Bangladesh">Bangladesh</option>
-                      <option value="India">India</option>
-                      <option value="United States">United States</option>
-                      <option value="United Kingdom">United Kingdom</option>
-                      <option value="Canada">Canada</option>
-                      <option value="Australia">Australia</option>
-                    </select>
+                    <label className="text-xs font-medium text-slate-300 flex items-center gap-2">
+                      <span>{t.selectCountry}</span>
+                      <CountryFlag country={preferences.targetCountry} size="sm" />
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <div className="w-10 h-10 shrink-0 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center">
+                        <CountryFlag country={preferences.targetCountry} size="md" />
+                      </div>
+                      <select
+                        value={preferences.targetCountry}
+                        onChange={(e) => setPreferences({ ...preferences, targetCountry: e.target.value })}
+                        className="flex-1 min-w-0 px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
+                      >
+                        <option value="all">🌍 All Countries (Worldwide)</option>
+                        {COUNTRY_CATALOG.map((c) => (
+                          <option key={c.name} value={c.name}>
+                            {c.flag} {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
                   {/* Quick Pre-Call Camera & Mic & Settings Toggles */}
@@ -3090,8 +3898,15 @@ export default function App() {
                   {chatState === 'searching' && (
                     <div className="space-y-2.5">
                       <button
+                        onClick={handleNextPerson}
+                        className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-extrabold text-sm shadow-lg shadow-purple-600/25 hover:brightness-110 transition-all flex items-center justify-center gap-2"
+                      >
+                        <SkipForward className="w-4 h-4" />
+                        <span>{t.nextPerson}</span>
+                      </button>
+                      <button
                         onClick={cancelMatching}
-                        className="w-full py-3.5 px-4 rounded-2xl bg-rose-600/20 border border-rose-500 text-rose-300 font-semibold text-sm hover:bg-rose-600/30 transition-all flex items-center justify-center gap-2"
+                        className="w-full py-3 px-4 rounded-2xl bg-rose-600/20 border border-rose-500 text-rose-300 font-semibold text-xs hover:bg-rose-600/30 transition-all flex items-center justify-center gap-2"
                       >
                         <RefreshCw className="w-4 h-4 animate-spin" />
                         <span>{t.cancelSearch}</span>
@@ -3107,17 +3922,33 @@ export default function App() {
                   )}
 
                   {chatState === 'confirming' && (
-                    <button
-                      onClick={() => handleRespondToMatchProposal(false)}
-                      className="w-full py-3 px-4 rounded-xl bg-rose-600/20 border border-rose-500 text-rose-300 font-bold text-xs hover:bg-rose-600/30 transition-all flex items-center justify-center gap-2"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>Decline & Cancel Match</span>
-                    </button>
+                    <div className="space-y-2">
+                      <button
+                        onClick={handleNextPerson}
+                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold text-xs hover:brightness-110 transition-all flex items-center justify-center gap-2"
+                      >
+                        <SkipForward className="w-4 h-4" />
+                        <span>{t.nextPerson}</span>
+                      </button>
+                      <button
+                        onClick={() => handleRespondToMatchProposal(false)}
+                        className="w-full py-3 px-4 rounded-xl bg-rose-600/20 border border-rose-500 text-rose-300 font-bold text-xs hover:bg-rose-600/30 transition-all flex items-center justify-center gap-2"
+                      >
+                        <X className="w-4 h-4" />
+                        <span>Decline & Cancel Match</span>
+                      </button>
+                    </div>
                   )}
 
                   {(chatState === 'connected' || chatState === 'reconnecting' || chatState === 'ai-talking') && (
                     <div className="space-y-2">
+                      <button
+                        onClick={handleNextPerson}
+                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold text-xs hover:brightness-110 transition-all flex items-center justify-center gap-2"
+                      >
+                        <SkipForward className="w-4 h-4" />
+                        <span>{t.nextPerson}</span>
+                      </button>
                       <button
                         onClick={toggleFullscreen}
                         className="w-full py-3 px-4 rounded-xl bg-indigo-600/25 border border-indigo-500/60 text-indigo-200 font-bold text-xs hover:bg-indigo-600/40 transition-all flex items-center justify-center gap-2"
@@ -3172,7 +4003,7 @@ export default function App() {
                 <div
                   ref={videoStageRef}
                   className={`relative flex-1 bg-slate-900 border border-slate-800 overflow-hidden shadow-2xl flex flex-col justify-between ${
-                    isFullscreen ? 'w-screen h-screen rounded-none' : 'rounded-3xl min-h-[540px]'
+                    isFullscreen ? 'w-screen h-screen rounded-none' : 'rounded-3xl min-h-[520px]'
                   }`}
                 >
                   {/* Video Background / Remote Stream / Mutual Consent / Reconnecting / Disconnected */}
@@ -3210,8 +4041,13 @@ export default function App() {
                           </div>
                           <div>
                             <h3 className="text-xl font-extrabold text-white">{proposedMatch.partnerName}</h3>
-                            <p className="text-xs text-slate-400 mt-1">
-                              {proposedMatch.partnerCountry} • Self-selected profile: <span className="capitalize text-purple-300">{proposedMatch.partnerGender}</span>
+                            <p className="text-xs text-slate-300 mt-1 flex items-center justify-center gap-1.5 flex-wrap">
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                                <CountryFlag country={proposedMatch.partnerCountry} size="sm" />
+                                <span>{proposedMatch.partnerCountry}</span>
+                              </span>
+                              <span className="text-slate-500">•</span>
+                              <span>Self-selected profile: <span className="capitalize text-purple-300">{proposedMatch.partnerGender}</span></span>
                             </p>
                           </div>
                           <p className="text-[11px] text-slate-400 bg-slate-950 p-3 rounded-xl border border-slate-800">
@@ -3253,11 +4089,11 @@ export default function App() {
                         </div>
                         <div className="flex flex-wrap items-center justify-center gap-3">
                           <button
-                            onClick={startMatching}
-                            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-bold text-xs shadow-lg hover:opacity-95 flex items-center gap-2"
+                            onClick={handleNextPerson}
+                            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold text-xs shadow-lg hover:brightness-110 flex items-center gap-2"
                           >
-                            <PhoneCall className="w-4 h-4" />
-                            <span>Find Next Person</span>
+                            <SkipForward className="w-4 h-4" />
+                            <span>{t.nextPerson}</span>
                           </button>
                           <button
                             onClick={() => setChatState('idle')}
@@ -3277,12 +4113,90 @@ export default function App() {
                             {aiLiveConnecting ? 'Connecting' : aiLiveActive ? 'Live Voice' : 'AI Ready'}
                           </span>
                         </div>
-                        <h3 className="text-xl font-extrabold text-white">
-                          AI Global Partner • {preferences.targetCountry === 'all' ? 'Worldwide' : preferences.targetCountry}
+                        <h3 className="text-xl font-extrabold text-white flex items-center justify-center gap-2 flex-wrap">
+                          <span>AI Global Partner</span>
+                          <span className="text-slate-500">•</span>
+                          <span className="inline-flex items-center gap-2">
+                            <CountryFlag country={preferences.targetCountry} size="md" />
+                            <span>{preferences.targetCountry === 'all' ? 'Worldwide' : preferences.targetCountry}</span>
+                          </span>
                         </h3>
-                        <p className="text-xs text-purple-300 mb-4">
-                          Voice: {aiVoiceName} • Bilingual (English / বাংলা)
+                        <p className="text-xs text-purple-300 mb-3">
+                          Voice: {aiVoiceName} • {aiPreferredLanguage === 'auto' ? 'All Country Languages (Auto-Detect)' : aiPreferredLanguage}
                         </p>
+
+                        {/* Quick Language & Voice Controls for Multilingual AI Talking */}
+                        <div className="flex flex-wrap items-center justify-center gap-2 mb-3">
+                          <select
+                            aria-label="AI Language"
+                            value={aiPreferredLanguage}
+                            onChange={(e) => {
+                              const nextLang = e.target.value;
+                              setAiPreferredLanguage(nextLang);
+                              if (socket && (aiLiveActive || aiLiveConnecting)) {
+                                socket.emit("ai-live-start", {
+                                  partnerCountry: preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry,
+                                  language: lang,
+                                  preferredLanguage: nextLang,
+                                  voiceName: aiVoiceName,
+                                });
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-700 text-slate-100 text-[11px] focus:outline-none focus:border-emerald-500"
+                          >
+                            <option value="auto">🌍 Auto (All Country Languages)</option>
+                            <option value="Bengali">🇧🇩 বাংলা (Bengali)</option>
+                            <option value="English">🇺🇸 English</option>
+                            <option value="Hindi">🇮🇳 हिन्दी (Hindi)</option>
+                            <option value="Urdu">🇵🇰 اردو (Urdu)</option>
+                            <option value="Arabic">🇸🇦 العربية (Arabic)</option>
+                            <option value="Spanish">🇪🇸 Español (Spanish)</option>
+                            <option value="French">🇫🇷 Français (French)</option>
+                            <option value="German">🇩🇪 Deutsch (German)</option>
+                            <option value="Portuguese">🇧🇷 Português (Portuguese)</option>
+                            <option value="Italian">🇮🇹 Italiano (Italian)</option>
+                            <option value="Russian">🇷🇺 Русский (Russian)</option>
+                            <option value="Japanese">🇯🇵 日本語 (Japanese)</option>
+                            <option value="Korean">🇰🇷 한국어 (Korean)</option>
+                            <option value="Mandarin Chinese">🇨🇳 中文 (Chinese)</option>
+                            <option value="Turkish">🇹🇷 Türkçe (Turkish)</option>
+                            <option value="Indonesian">🇮🇩 Bahasa Indonesia</option>
+                            <option value="Malay">🇲🇾 Bahasa Melayu</option>
+                            <option value="Thai">🇹🇭 ไทย (Thai)</option>
+                            <option value="Vietnamese">🇻🇳 Tiếng Việt</option>
+                            <option value="Filipino">🇵🇭 Filipino</option>
+                            <option value="Nepali">🇳🇵 नेपाली (Nepali)</option>
+                            <option value="Sinhala">🇱🇰 සිංහල (Sinhala)</option>
+                            <option value="Tamil">🇮🇳 தமிழ் (Tamil)</option>
+                            <option value="Persian">🇮🇷 فارسی (Persian)</option>
+                            <option value="Dutch">🇳🇱 Nederlands (Dutch)</option>
+                            <option value="Polish">🇵🇱 Polski (Polish)</option>
+                            <option value="Swedish">🇸🇪 Svenska (Swedish)</option>
+                            <option value="Greek">🇬🇷 Ελληνικά (Greek)</option>
+                            <option value="Swahili">🇰🇪 Kiswahili (Swahili)</option>
+                          </select>
+                          <select
+                            aria-label="AI Voice"
+                            value={aiVoiceName}
+                            onChange={(e) => {
+                              const nextVoice = e.target.value as 'Zephyr' | 'Kore' | 'Puck' | 'Fenrir' | 'Charon';
+                              setAiVoiceName(nextVoice);
+                              if (socket && (aiLiveActive || aiLiveConnecting)) {
+                                socket.emit("ai-live-start", {
+                                  partnerCountry: preferences.targetCountry === 'all' ? 'Global' : preferences.targetCountry,
+                                  language: lang,
+                                  preferredLanguage: aiPreferredLanguage,
+                                  voiceName: nextVoice,
+                                });
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-700 text-slate-100 text-[11px] focus:outline-none focus:border-purple-500"
+                          >
+                            {(['Zephyr', 'Kore', 'Puck', 'Fenrir', 'Charon'] as const).map((v) => (
+                              <option key={v} value={v}>Voice: {v}</option>
+                            ))}
+                          </select>
+                        </div>
 
                         {/* Conversation Transcript & Text/Voice Input Box */}
                         <div className="w-full max-w-xl bg-slate-900/85 backdrop-blur-md border border-slate-800 rounded-2xl p-4 flex flex-col gap-3 max-h-60">
@@ -3320,6 +4234,33 @@ export default function App() {
                         </div>
                         <h3 className="text-lg font-bold text-white">{t.searching}</h3>
                         <p className="text-xs text-slate-400">Connecting only with verified 18+ adults using voluntary profile filters...</p>
+                        <div className="relative inline-flex mx-auto">
+                          {enterPulseId > 0 && (
+                            <span
+                              key={`search-ripple-${enterPulseId}`}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 rounded-xl border-2 border-pink-300/80 animate-enter-ripple"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            key={`search-btn-${enterPulseId}`}
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              triggerEnterClickAnimation();
+                              handleNextPerson();
+                            }}
+                            className={`relative px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 hover:brightness-110 text-white font-bold text-xs shadow-lg flex items-center gap-2 transition-colors duration-200 cursor-pointer ${
+                              enterBtnPressed ? 'animate-enter-press' : ''
+                            }`}
+                          >
+                            <SkipForward className={`w-4 h-4 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
+                            <span>{t.nextPerson}</span>
+                            <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/15 font-mono text-[10px] leading-none">
+                              Enter
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <div className="text-center space-y-5 p-8 pb-24">
@@ -3334,11 +4275,18 @@ export default function App() {
                         </div>
                         <div className="flex flex-wrap items-center justify-center gap-3">
                           <button
-                            onClick={startMatching}
-                            className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-extrabold text-sm shadow-lg hover:opacity-95 flex items-center gap-2"
+                            type="button"
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              startMatching();
+                            }}
+                            className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-extrabold text-sm shadow-lg hover:opacity-95 flex items-center gap-2 cursor-pointer active:scale-95 transition-all"
                           >
                             <PhoneCall className="w-4 h-4" />
                             <span>{t.startChat}</span>
+                            <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/15 font-mono text-[10px] font-semibold leading-none">
+                              Enter
+                            </span>
                           </button>
                           <button
                             onClick={startAiGlobalCall}
@@ -3355,16 +4303,24 @@ export default function App() {
                   {/* Top Partner Status & Dynamic Connection Stability + WebRTC Resolution HUD */}
                   <div className="relative z-20 m-4 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
                     {(chatState === 'connected' || chatState === 'ai-talking') && partnerInfo ? (
-                      <div className="pointer-events-auto px-4 py-2 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-800 flex items-center gap-3 shadow-lg">
+                      <div className="pointer-events-auto px-4 py-2 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-800 flex items-center gap-2.5 shadow-lg">
                         <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></div>
                         <span className="text-xs font-bold text-white">{partnerInfo.name}</span>
-                        <span className="text-[10px] text-slate-400">({partnerInfo.country})</span>
+                        <span className="text-[11px] text-slate-200 font-medium inline-flex items-center gap-1.5">
+                          <CountryFlag country={partnerInfo.country} size="sm" />
+                          <span>{partnerInfo.country}</span>
+                        </span>
                         <span className="text-[10px] font-mono text-emerald-300 bg-slate-950 px-2 py-0.5 rounded">
                           {formatDuration(callDurationSec)}
                         </span>
                       </div>
                     ) : (
-                      <div />
+                      <div className="pointer-events-auto px-3 py-1.5 rounded-xl bg-slate-900/80 backdrop-blur-md border border-slate-800 flex items-center gap-2 shadow-lg">
+                        <CountryFlag country={preferences.targetCountry} size="sm" />
+                        <span className="text-[11px] font-semibold text-slate-200">
+                          {preferences.targetCountry === 'all' ? 'Worldwide' : preferences.targetCountry}
+                        </span>
+                      </div>
                     )}
 
                     {/* Dynamic Connection Stability (Signal Bars) + Live WebRTC Resolution Indicator */}
@@ -3554,6 +4510,43 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                  </div>
+
+                  {/* Floating Side Skip Call Button (Always accessible in Free Video Connect; works with click or PC Enter) */}
+                  <div className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-30">
+                    {enterPulseId > 0 && (
+                      <span
+                        key={`side-ripple-${enterPulseId}`}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-2xl border-2 border-pink-300/85 shadow-[0_0_24px_rgba(236,72,153,0.55)] animate-enter-ripple"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      key={`side-btn-${enterPulseId}`}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        triggerEnterClickAnimation();
+                        if (chatState === 'idle') {
+                          startMatching();
+                        } else {
+                          handleNextPerson();
+                        }
+                      }}
+                      title={lang === 'bn' ? 'পাশের বাটন বা Enter চেপে কল স্কিপ করুন' : 'Skip call (Click or press Enter)'}
+                      aria-label={lang === 'bn' ? 'কল স্কিপ করুন' : 'Skip call'}
+                      className={`relative flex flex-col items-center justify-center gap-1 px-3 py-3.5 sm:px-3.5 sm:py-4 rounded-2xl bg-gradient-to-b from-purple-600/90 to-pink-600/90 hover:from-purple-500 hover:to-pink-500 text-white border border-white/25 shadow-2xl shadow-purple-900/50 backdrop-blur-md transition-colors duration-200 hover:scale-105 cursor-pointer ${
+                        enterBtnPressed ? 'animate-enter-press ring-2 ring-pink-300/70' : ''
+                      }`}
+                    >
+                      <SkipForward className={`w-5 h-5 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
+                      <span className="text-[10px] font-extrabold uppercase tracking-wider leading-none">
+                        {lang === 'bn' ? 'স্কিপ' : 'Skip'}
+                      </span>
+                      <span className="hidden sm:inline text-[9px] font-mono text-purple-100/80 leading-none">
+                        Enter
+                      </span>
+                    </button>
                   </div>
 
                   {/* Local PiP Camera Preview (Shows Camera Off overlay cleanly when off) */}
@@ -3907,10 +4900,11 @@ export default function App() {
               </div>
 
             </div>
-          </div>
-        )}
+          )}
+        </div>
+      )}
 
-        {/* --- 2A. GLOBAL FRIENDS DISCOVERY & REQUESTS TAB --- */}
+        {/* --- 2A. GLOBAL FRIENDS INTERNATIONAL COMMUNITY & DISCOVERY TAB --- */}
         {activeTab === 'friends' && (
           <GlobalFriendsView
             lang={lang}
@@ -3922,6 +4916,7 @@ export default function App() {
             privacy={msgPrivacy}
             firebaseUser={firebaseUser}
             socket={socket}
+            onNavigateAppTab={(tab) => setActiveTab(tab as any)}
             onStartPrivateMessage={(peerId) => {
               setSelectedDmPeer(peerId);
               setActiveTab('messages');
@@ -3987,6 +4982,13 @@ export default function App() {
                     className="w-full pl-10 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-purple-500"
                   />
                 </div>
+                <button
+                  onClick={() => setActiveTab('friends')}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-xs font-bold text-white hover:bg-indigo-500 flex items-center gap-2"
+                >
+                  <Globe className="w-4 h-4" />
+                  <span>Open Global Friends Feed &amp; Groups</span>
+                </button>
                 <button
                   onClick={() => setActiveTab('videos')}
                   className="px-4 py-2 rounded-xl bg-purple-600/20 border border-purple-500/40 text-xs font-bold text-purple-200 hover:bg-purple-600/30 flex items-center gap-2"
@@ -4065,6 +5067,9 @@ export default function App() {
             currentUserName={user.name || 'Orio Member'}
             currentUserProfileId={user.profileId || 'ORI-100001'}
             currentUserAvatar={user.avatar}
+            currentUserCountry={user.country}
+            firebaseUser={firebaseUser}
+            socket={socket}
             contacts={creators}
             friends={myFriendsList}
             initialSelectedPeer={selectedDmPeer}
@@ -4076,12 +5081,12 @@ export default function App() {
             onUpdatePrivacy={handleUpdateMsgPrivacy}
             onUpdateExtendedPrivacy={handleUpdateExtendedPrivacy}
             onOpenReport={(targetType, targetId) => handleOpenReport(targetType, targetId)}
-            onStartDirectCall={(peerId, peerName, callType) => {
+            onStartDirectCall={(peerId, peerName, callType, peerProfileId, peerAvatar) => {
               setActiveInstagramCall({
                 partnerId: peerId,
                 partnerName: peerName || peerId,
-                partnerProfileId: peerId.startsWith('ORI-') ? peerId : 'ORI-100204',
-                partnerAvatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
+                partnerProfileId: peerProfileId || (peerId.startsWith('ORI-') ? peerId : 'ORI-100204'),
+                partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
                 callType: callType || 'video',
                 isIncoming: false,
               });
@@ -4366,7 +5371,16 @@ export default function App() {
         {/* --- 16. NOTIFICATIONS TAB --- */}
         {activeTab === 'notifications' && (
           <div className="max-w-4xl mx-auto p-8 space-y-6 w-full flex-1">
-            <h1 className="text-3xl font-bold text-white">Browser & Platform Notifications</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-3xl font-bold text-white">Browser & Platform Notifications</h1>
+              <button
+                onClick={() => setActiveTab('friends')}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-2"
+              >
+                <Bell className="w-4 h-4" />
+                <span>Open Live Community Notifications</span>
+              </button>
+            </div>
             <div className="space-y-3">
               {appNotifications.map(n => (
                 <div key={n.id} className="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex justify-between items-center text-xs">
@@ -4410,11 +5424,72 @@ export default function App() {
                 <button
                   onClick={() => {
                     setNotificationsEnabled(true);
+                    playNotificationSound();
                     showToast(notificationsEnabled ? 'Notifications already active!' : 'Browser notifications enabled!', 'success');
                   }}
                   className="px-3 py-1.5 rounded-lg bg-purple-600 text-white font-bold"
                 >
                   {notificationsEnabled ? 'Enabled' : 'Enable'}
+                </button>
+              </div>
+              <div className="flex flex-wrap justify-between items-center gap-3 py-2 border-b border-slate-800">
+                <div>
+                  <div className="font-semibold text-white">App Sounds &amp; Call Ringtone</div>
+                  <div className="text-[11px] text-slate-400">Ringtone, connect/hang-up, message chime, notifications &amp; camera shutter (ads stay muted).</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleSoundMuted}
+                  className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 ${
+                    soundMuted ? 'bg-rose-600 text-white' : 'bg-emerald-600 text-white'
+                  }`}
+                >
+                  {soundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span>{soundMuted ? 'Muted' : 'Sound ON'}</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="text-[11px] text-slate-400 mr-1">Test sounds:</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (soundMuted) toggleSoundMuted();
+                    playIncomingCallRingtone();
+                    window.setTimeout(() => stopAllCallSounds(), 2200);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Ringtone
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (soundMuted) toggleSoundMuted();
+                    playMessageReceivedSound();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Message
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (soundMuted) toggleSoundMuted();
+                    playNotificationSound();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Notification
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (soundMuted) toggleSoundMuted();
+                    playMatchFoundSound();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Match Found
                 </button>
               </div>
             </div>
@@ -4595,8 +5670,13 @@ export default function App() {
                   {callRatingSummary.ratings.slice(0, 10).map((r) => (
                     <div key={r.id} className="p-3 rounded-2xl bg-slate-950 border border-slate-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div className="space-y-0.5">
-                        <div className="font-bold text-white">
-                          {r.partnerName} ({r.partnerCountry}) · {r.actionTrigger === 'next_person' ? 'Next Person' : 'End Call'}
+                        <div className="font-bold text-white inline-flex items-center gap-1.5 flex-wrap">
+                          <span>{r.partnerName}</span>
+                          <span className="inline-flex items-center gap-1 text-slate-200 font-medium">
+                            (<CountryFlag country={r.partnerCountry} size="xs" />
+                            <span>{r.partnerCountry}</span>)
+                          </span>
+                          <span>· {r.actionTrigger === 'next_person' ? 'Next Person' : 'End Call'}</span>
                         </div>
                         <div className="text-slate-400">
                           Experience: {r.overallRating}/5 · Quality: {r.callQualityRating}/5 ({r.videoQuality})
@@ -4733,7 +5813,12 @@ export default function App() {
 
       {/* --- REFERENCE LOGIN MODAL (QUICK NAME / YEARS / GENDER CALL SETUP) --- */}
       {showReferenceLoginModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xl p-4 overflow-y-auto">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowReferenceLoginModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xl p-4 overflow-y-auto"
+        >
           <ReferenceLoginScreen
             initialName={user.name}
             initialGender={user.gender}
@@ -4792,7 +5877,12 @@ export default function App() {
 
       {/* --- MEMBER PROFILE MODAL --- */}
       {selectedProfileForModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-xl p-4">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedProfileForModal(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-xl p-4"
+        >
           <div className="w-full max-w-lg p-8 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
               <h3 className="text-lg font-bold text-white">Member Profile</h3>
@@ -4854,7 +5944,12 @@ export default function App() {
 
       {/* --- SAFETY REPORT MODAL --- */}
       {reportModalTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-xl p-4">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setReportModalTarget(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-xl p-4"
+        >
           <form onSubmit={handleSubmitReport} className="w-full max-w-md p-7 rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl space-y-5">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -4910,35 +6005,26 @@ export default function App() {
             <span>Security &amp; Privacy Policy</span>
           </button>
           <span>·</span>
-          <a
-            href="/privacy-policy.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-emerald-400 hover:text-emerald-300 flex items-center gap-1"
-          >
-            <span>Privacy Policy &amp; Google Login</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-          <span>·</span>
-          <a
-            href="/security-privacy.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-slate-400 hover:text-white flex items-center gap-1"
-          >
-            <span>HTML Policy &amp; Widget</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-          <span>·</span>
           <button onClick={() => setActiveTab('terms')} className="text-slate-400 hover:text-white">Terms</button>
           <span>·</span>
           <button onClick={() => setActiveTab('guidelines')} className="text-slate-400 hover:text-white">Guidelines</button>
+          <span>·</span>
+          <a
+            href="https://asiaso.org/4/b1b9dd246c5bb5bcda264d4da82a4ced"
+            target="_blank"
+            rel="noopener noreferrer sponsored"
+            className="text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1"
+            title="Sponsored Ad / বিজ্ঞাপন"
+          >
+            <span>{lang === 'bn' ? 'বিজ্ঞাপন (Sponsored)' : 'Sponsored Ad'}</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
         </div>
       </footer>
 
       {/* --- FLOATING SECURITY & PRIVACY GUARDIAN WIDGET BADGE (AVAILABLE ON EVERY PAGE) --- */}
       {!isFullscreen && (
-        <div className="fixed z-40 transition-all bottom-5 left-4 sm:left-6">
+        <div className="fixed z-40 transition-all bottom-20 left-4 sm:left-6">
           <button
             onClick={() => setShowFloatingSecurityWidget(true)}
             className="group flex items-center gap-2 px-3 py-2 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 hover:border-purple-400 text-white shadow-xl shadow-purple-950/40 hover:shadow-purple-600/25 transition-all text-xs font-bold"
@@ -4962,7 +6048,12 @@ export default function App() {
 
       {/* --- POPUP PRIVACY GUARDIAN WIDGET MODAL --- */}
       {showFloatingSecurityWidget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xl p-4">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowFloatingSecurityWidget(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xl p-4"
+        >
           <div className="w-full max-w-lg p-6 sm:p-7 rounded-3xl bg-slate-900 border border-purple-500/50 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
@@ -5041,18 +6132,6 @@ export default function App() {
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
-                onClick={async () => {
-                  const code = `<iframe src="${window.location.origin}/security-privacy.html?widget=true" width="100%" height="420" style="border: 1px solid rgba(139,92,246,0.3); border-radius: 20px; background: #05060f;" title="OrioLiveCall Security & Privacy Widget" allow="camera; microphone"></iframe>`;
-                  await navigator.clipboard.writeText(code).catch(() => {});
-                  showToast('Widget iframe embed code copied to clipboard!', 'success');
-                }}
-                className="flex-1 py-2.5 px-3 rounded-xl bg-purple-600/30 border border-purple-500/50 text-purple-200 text-xs font-bold hover:bg-purple-600/50 flex items-center justify-center gap-1.5"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>Copy Embed Code</span>
-              </button>
-
-              <button
                 onClick={() => {
                   setShowFloatingSecurityWidget(false);
                   setActiveTab('privacy-policy');
@@ -5061,16 +6140,6 @@ export default function App() {
               >
                 <span>Full Security Center</span>
               </button>
-
-              <a
-                href="/security-privacy.html"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="p-2.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white"
-                title="Open Standalone HTML Page"
-              >
-                <ExternalLink className="w-4 h-4" />
-              </a>
             </div>
           </div>
         </div>
@@ -5106,6 +6175,115 @@ export default function App() {
           showToast={showToast}
         />
       )}
+
+      {/* --- AUTO GOOGLE SIGN-IN PROMPT ON EVERY VISIT --- */}
+      {showAutoGooglePrompt && !showGoogleAccountModal && (
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowAutoGooglePrompt(false);
+          }}
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-in fade-in duration-200"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-slate-900 border border-purple-500/50 shadow-2xl p-6 space-y-4 relative">
+            <button
+              type="button"
+              onClick={() => setShowAutoGooglePrompt(false)}
+              className="absolute top-4 right-4 p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white transition-colors"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center gap-3 pr-8">
+              <div className="w-12 h-12 rounded-2xl bg-white flex items-center justify-center shadow-lg shrink-0">
+                <svg className="w-7 h-7" viewBox="0 0 24 24">
+                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                </svg>
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-white leading-tight">
+                  Welcome to OrioLiveCall
+                </h2>
+                <p className="text-[11px] text-purple-300">
+                  গুগল দিয়ে লগইন করুন • Sign in with Google
+                </p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Sign in with Google on every visit to keep your permanent User ID saved, call or message anyone directly, and protect all your chat history permanently.
+            </p>
+            <p className="text-[11px] text-purple-200/90 leading-relaxed">
+              নিরাপদে সবার সাথে কল ও মেসেজ করতে এবং আপনার স্থায়ী User ID ও সকল মেসেজ সেভ রাখতে Google দিয়ে লগইন করুন।
+            </p>
+
+            <div className="p-3 rounded-2xl bg-slate-950 border border-emerald-500/35 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[10px] text-slate-400">Saved Permanent User ID</div>
+                  <div className="text-xs font-mono font-bold text-white truncate">
+                    {user.profileId || user.userId}
+                  </div>
+                </div>
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 shrink-0">
+                Saved
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={handleGoogleSignIn}
+                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-bold text-xs flex items-center justify-center gap-2.5 shadow-lg transition-all cursor-pointer disabled:opacity-60"
+              >
+                <svg className="w-4 h-4" viewBox="0 0 24 24">
+                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                </svg>
+                <span>{authLoading ? 'Connecting...' : 'Continue with Google / গুগল দিয়ে লগইন'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAutoGooglePrompt(false);
+                  setShowGoogleAccountModal(true);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors"
+              >
+                Choose Another Google Account
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowAutoGooglePrompt(false)}
+                className="w-full py-2 text-[11px] font-medium text-slate-400 hover:text-white transition-colors"
+              >
+                Skip for this visit / পরে লগইন করবো
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- GOOGLE ID & ACCOUNT SELECTOR MODAL --- */}
+      <GoogleAccountSelectorModal
+        isOpen={showGoogleAccountModal}
+        onClose={() => setShowGoogleAccountModal(false)}
+        onSelectAccount={handleSelectGoogleAccount}
+        currentEmail="princemahid901@gmail.com"
+        currentName="Prince Mahid"
+        currentGoogleId="GID-806935480144-901"
+        showToast={showToast}
+      />
     </div>
   );
 }

@@ -38,6 +38,21 @@ service cloud.firestore {
       );
     }
 
+    function isGroupMember(groupId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid));
+    }
+
+    function isGroupAdmin(groupId) {
+      return isGroupMember(groupId) && get(/databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid)).data.role == 'admin';
+    }
+
+    function canReadGroup(groupId) {
+      return isSignedIn() && (
+        get(/databases/$(database)/documents/global_groups/$(groupId)).data.visibility == 'public' ||
+        isGroupMember(groupId)
+      );
+    }
+
     // Validation Blueprints
     function isValidUserAccount(data, userId) {
       return data.keys().hasAll(['uid', 'userId', 'verified', 'createdAt', 'updatedAt'])
@@ -79,6 +94,149 @@ service cloud.firestore {
         && (!('monthlyPrice' in data) || (data.monthlyPrice is number && data.monthlyPrice >= 0))
         && (!('yearlyPrice' in data) || (data.yearlyPrice is number && data.yearlyPrice >= 0))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidSanitizedPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'userId', 'profileId', 'name', 'username', 'country', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'userId', 'profileId', 'name', 'username', 'country', 'gender', 'bio', 'avatar', 'preferredLanguage', 'online', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 64 && isValidId(data.userId)
+        && data.profileId is string && data.profileId.size() <= 32 && data.profileId.matches('^ORI-[0-9]{6,12}$')
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.username is string && data.username.size() > 0 && data.username.size() <= 60
+        && data.country is string && data.country.size() > 0 && data.country.size() <= 80
+        && (!('gender' in data) || data.gender in ['girls', 'boys', 'other'])
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 500))
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 500))
+        && (!('preferredLanguage' in data) || (data.preferredLanguage is string && data.preferredLanguage.size() <= 16))
+        && (!('online' in data) || data.online is bool)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserIdRegistry(data, permanentId) {
+      return data.keys().hasAll(['permanentId', 'uid', 'createdAt'])
+        && data.keys().hasOnly(['permanentId', 'uid', 'createdAt'])
+        && data.permanentId is string && data.permanentId == permanentId && data.permanentId.matches('^ORI-[0-9]{6,12}$')
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && isValidId(data.uid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGlobalMessage(data, messageId) {
+      return data.keys().hasAll(['id', 'clientMsgId', 'authorUid', 'authorProfileId', 'authorName', 'authorCountry', 'text', 'likesCount', 'replyCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientMsgId', 'authorUid', 'authorProfileId', 'authorName', 'authorUsername', 'authorAvatar', 'authorCountry', 'text', 'imageUrl', 'language', 'likesCount', 'replyCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == messageId && data.id.size() <= 64
+        && data.clientMsgId is string && isValidId(data.clientMsgId) && data.clientMsgId.size() <= 64
+        && data.authorUid is string && data.authorUid.size() > 0 && data.authorUid.size() <= 128
+        && data.authorProfileId is string && data.authorProfileId.matches('^ORI-[0-9]{6,12}$')
+        && data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 100
+        && (!('authorUsername' in data) || (data.authorUsername is string && data.authorUsername.size() <= 60))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 500))
+        && data.authorCountry is string && data.authorCountry.size() > 0 && data.authorCountry.size() <= 80
+        && data.text is string && data.text.size() <= 2000
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 16))
+        && data.likesCount is number && data.likesCount >= 0
+        && data.replyCount is number && data.replyCount >= 0
+        && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessageReply(data, replyId) {
+      return data.keys().hasAll(['id', 'clientMsgId', 'parentType', 'parentMessageId', 'authorUid', 'authorProfileId', 'authorName', 'authorCountry', 'text', 'likesCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientMsgId', 'parentType', 'parentMessageId', 'groupId', 'replyPreview', 'authorUid', 'authorProfileId', 'authorName', 'authorUsername', 'authorAvatar', 'authorCountry', 'text', 'imageUrl', 'language', 'likesCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == replyId && data.id.size() <= 64
+        && data.clientMsgId is string && isValidId(data.clientMsgId) && data.clientMsgId.size() <= 64
+        && data.parentType in ['global', 'group']
+        && data.parentMessageId is string && isValidId(data.parentMessageId) && data.parentMessageId.size() <= 64
+        && (!('groupId' in data) || (data.groupId is string && isValidId(data.groupId) && data.groupId.size() <= 64))
+        && (!('replyPreview' in data) || (data.replyPreview is string && data.replyPreview.size() <= 240))
+        && data.authorUid is string && data.authorUid.size() > 0 && data.authorUid.size() <= 128
+        && data.authorProfileId is string && data.authorProfileId.matches('^ORI-[0-9]{6,12}$')
+        && data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 100
+        && (!('authorUsername' in data) || (data.authorUsername is string && data.authorUsername.size() <= 60))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 500))
+        && data.authorCountry is string && data.authorCountry.size() > 0 && data.authorCountry.size() <= 80
+        && data.text is string && data.text.size() <= 2000
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 16))
+        && data.likesCount is number && data.likesCount >= 0
+        && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGlobalGroup(data, groupId) {
+      return data.keys().hasAll(['id', 'name', 'description', 'country', 'visibility', 'createdByUid', 'createdByProfileId', 'memberCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'avatar', 'country', 'language', 'visibility', 'createdByUid', 'createdByProfileId', 'memberCount', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == groupId && data.id.size() <= 64
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 500
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 500))
+        && data.country is string && data.country.size() > 0 && data.country.size() <= 80
+        && (!('language' in data) || (data.language is string && data.language.size() <= 24))
+        && data.visibility in ['public', 'private']
+        && data.createdByUid is string && data.createdByUid.size() > 0 && data.createdByUid.size() <= 128
+        && data.createdByProfileId is string && data.createdByProfileId.matches('^ORI-[0-9]{6,12}$')
+        && data.memberCount is number && data.memberCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGroupMember(data, memberDocId) {
+      return data.keys().hasAll(['id', 'groupId', 'uid', 'profileId', 'name', 'role', 'muted', 'joinedAt'])
+        && data.keys().hasOnly(['id', 'groupId', 'uid', 'profileId', 'name', 'avatar', 'country', 'role', 'muted', 'joinedAt'])
+        && data.id is string && data.id == memberDocId && data.id.size() <= 128
+        && data.groupId is string && isValidId(data.groupId) && data.groupId.size() <= 64
+        && data.uid is string && isValidId(data.uid) && data.uid.size() <= 128
+        && data.profileId is string && data.profileId.matches('^ORI-[0-9]{6,12}$')
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 500))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && data.role in ['admin', 'moderator', 'member']
+        && data.muted is bool
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidGroupMessage(data, messageId) {
+      return data.keys().hasAll(['id', 'clientMsgId', 'groupId', 'authorUid', 'authorProfileId', 'authorName', 'authorCountry', 'text', 'likesCount', 'replyCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientMsgId', 'groupId', 'authorUid', 'authorProfileId', 'authorName', 'authorUsername', 'authorAvatar', 'authorCountry', 'text', 'imageUrl', 'language', 'replyToMessageId', 'replyPreview', 'likesCount', 'replyCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == messageId && data.id.size() <= 64
+        && data.clientMsgId is string && isValidId(data.clientMsgId) && data.clientMsgId.size() <= 64
+        && data.groupId is string && isValidId(data.groupId) && data.groupId.size() <= 64
+        && data.authorUid is string && data.authorUid.size() > 0 && data.authorUid.size() <= 128
+        && data.authorProfileId is string && data.authorProfileId.matches('^ORI-[0-9]{6,12}$')
+        && data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 100
+        && (!('authorUsername' in data) || (data.authorUsername is string && data.authorUsername.size() <= 60))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 500))
+        && data.authorCountry is string && data.authorCountry.size() > 0 && data.authorCountry.size() <= 80
+        && data.text is string && data.text.size() <= 2000
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 16))
+        && (!('replyToMessageId' in data) || (data.replyToMessageId is string && isValidId(data.replyToMessageId) && data.replyToMessageId.size() <= 64))
+        && (!('replyPreview' in data) || (data.replyPreview is string && data.replyPreview.size() <= 240))
+        && data.likesCount is number && data.likesCount >= 0
+        && data.replyCount is number && data.replyCount >= 0
+        && data.deleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationItem(data, notificationId) {
+      return data.keys().hasAll(['id', 'recipientUid', 'actorUid', 'actorName', 'type', 'title', 'body', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientUid', 'actorUid', 'actorName', 'actorProfileId', 'type', 'title', 'body', 'targetId', 'groupId', 'read', 'createdAt'])
+        && data.id is string && data.id == notificationId && data.id.size() <= 64
+        && data.recipientUid is string && data.recipientUid.size() > 0 && data.recipientUid.size() <= 128
+        && data.actorUid is string && data.actorUid.size() > 0 && data.actorUid.size() <= 128
+        && data.actorName is string && data.actorName.size() > 0 && data.actorName.size() <= 100
+        && (!('actorProfileId' in data) || (data.actorProfileId is string && data.actorProfileId.matches('^ORI-[0-9]{6,12}$')))
+        && data.type in ['reply', 'reaction', 'like', 'group_message', 'group_invite', 'friend_request', 'system']
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.body is string && data.body.size() > 0 && data.body.size() <= 300
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && (!('groupId' in data) || (data.groupId is string && data.groupId.size() <= 64))
+        && data.read is bool
+        && data.createdAt is timestamp;
     }
 
     function isValidWalletAccount(data, userId) {
@@ -223,7 +381,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'reporterUid', 'targetType', 'targetId', 'reason', 'status', 'createdAt'])
         && data.id is string && data.id == reportId && data.id.size() <= 64
         && data.reporterUid is string && data.reporterUid.size() > 0 && data.reporterUid.size() <= 128
-        && data.targetType in ['video', 'short', 'livestream', 'user', 'message']
+        && data.targetType in ['video', 'short', 'livestream', 'user', 'message', 'global_message', 'reply', 'group', 'group_message']
         && data.targetId is string && data.targetId.size() > 0 && data.targetId.size() <= 128
         && data.reason is string && data.reason.size() > 0 && data.reason.size() <= 300
         && data.status in ['pending', 'reviewed', 'removed']
@@ -349,6 +507,18 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Collection: /user_id_registry/{permanentId}
+    match /user_id_registry/{permanentId} {
+      allow get: if isValidId(permanentId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(permanentId)
+        && isValidUserIdRegistry(incoming(), permanentId)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin();
+      allow delete: if isAdmin() && isValidId(permanentId);
+    }
+
     // Collection: /users/{userId} (PII strictly private to owner or admin)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -372,7 +542,7 @@ service cloud.firestore {
         );
       allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
 
-      // Subcollection: /users/{userId}/paymentMethods/{methodId} (PII/financial strictly private)
+      // Subcollection: /users/{userId}/paymentMethods/{methodId}
       match /paymentMethods/{methodId} {
         allow get: if isValidId(userId) && isValidId(methodId) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -393,7 +563,7 @@ service cloud.firestore {
       }
     }
 
-    // Collection: /profiles/{userId} (Public profiles for matching/community)
+    // Collection: /profiles/{userId} (Legacy public profile directory preserved)
     match /profiles/{userId} {
       allow get: if isValidId(userId) && isVerified();
       allow list: if isVerified() && resource.data.uid is string;
@@ -412,6 +582,207 @@ service cloud.firestore {
           (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['profileId', 'name', 'username', 'gender', 'country', 'bio', 'avatar', 'online', 'monthlyPrice', 'yearlyPrice', 'updatedAt']))
         );
       allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Collection: /public_profiles/{userId} (Sanitized Global Friends public directory, zero PII)
+    match /public_profiles/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.uid is string;
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidSanitizedPublicProfile(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId)
+        && isValidSanitizedPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().userId == existing().userId
+        && incoming().profileId == existing().profileId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'country', 'gender', 'bio', 'avatar', 'preferredLanguage', 'online', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Collection: /global_messages/{messageId}
+    match /global_messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.authorUid is string;
+      allow create: if isVerified() && isValidId(messageId)
+        && isValidGlobalMessage(incoming(), messageId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().deleted == false
+        && incoming().likesCount == 0
+        && incoming().replyCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(messageId)
+        && isValidGlobalMessage(incoming(), messageId)
+        && incoming().id == existing().id
+        && incoming().clientMsgId == existing().clientMsgId
+        && incoming().authorUid == existing().authorUid
+        && incoming().authorProfileId == existing().authorProfileId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().authorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'deleted', 'updatedAt'])) ||
+          (isVerified() && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'replyCount', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(messageId);
+    }
+
+    // Collection: /message_replies/{replyId}
+    match /message_replies/{replyId} {
+      allow get: if isValidId(replyId) && isSignedIn() && (
+        existing().parentType == 'global' ||
+        isAdmin() ||
+        ('groupId' in existing() && canReadGroup(existing().groupId))
+      );
+      allow list: if isSignedIn() && resource.data.authorUid is string && (
+        resource.data.parentType == 'global' ||
+        isAdmin() ||
+        ('groupId' in resource.data && isGroupMember(resource.data.groupId))
+      );
+      allow create: if isVerified() && isValidId(replyId)
+        && isValidMessageReply(incoming(), replyId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().deleted == false
+        && incoming().likesCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().parentType == 'global' && exists(/databases/$(database)/documents/global_messages/$(incoming().parentMessageId))) ||
+          (incoming().parentType == 'group' && 'groupId' in incoming() && exists(/databases/$(database)/documents/group_messages/$(incoming().parentMessageId)) && isGroupMember(incoming().groupId))
+        );
+      allow update: if isVerified() && isValidId(replyId)
+        && isValidMessageReply(incoming(), replyId)
+        && incoming().id == existing().id
+        && incoming().clientMsgId == existing().clientMsgId
+        && incoming().parentType == existing().parentType
+        && incoming().parentMessageId == existing().parentMessageId
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().authorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'deleted', 'updatedAt'])) ||
+          (isVerified() && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(replyId);
+    }
+
+    // Collection: /global_groups/{groupId}
+    match /global_groups/{groupId} {
+      allow get: if isValidId(groupId) && isSignedIn() && (canReadGroup(groupId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.visibility == 'public' || isGroupMember(resource.data.id) || isAdmin());
+      allow create: if isVerified() && isValidId(groupId)
+        && isValidGlobalGroup(incoming(), groupId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().memberCount == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(groupId)
+        && isValidGlobalGroup(incoming(), groupId)
+        && incoming().id == existing().id
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdByProfileId == existing().createdByProfileId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isGroupAdmin(groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'avatar', 'country', 'language', 'visibility', 'memberCount', 'updatedAt'])) ||
+          (isVerified() && existing().visibility == 'public' && incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(groupId) && (existing().createdByUid == request.auth.uid || isAdmin());
+    }
+
+    // Collection: /group_members/{memberDocId}
+    match /group_members/{memberDocId} {
+      allow get: if isValidId(memberDocId) && isSignedIn() && (existing().uid == request.auth.uid || canReadGroup(existing().groupId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isGroupMember(resource.data.groupId) || isAdmin());
+      allow create: if isVerified() && isValidId(memberDocId)
+        && isValidGroupMember(incoming(), memberDocId)
+        && memberDocId == (incoming().groupId + '_' + incoming().uid)
+        && exists(/databases/$(database)/documents/global_groups/$(incoming().groupId))
+        && incoming().joinedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().uid == request.auth.uid
+            && incoming().muted == false
+            && (
+              (get(/databases/$(database)/documents/global_groups/$(incoming().groupId)).data.createdByUid == request.auth.uid && incoming().role == 'admin') ||
+              (get(/databases/$(database)/documents/global_groups/$(incoming().groupId)).data.visibility == 'public' && incoming().role == 'member')
+            )
+          ) ||
+          (isGroupAdmin(incoming().groupId) && incoming().role in ['member', 'moderator'])
+        );
+      allow update: if isVerified() && isValidId(memberDocId)
+        && isValidGroupMember(incoming(), memberDocId)
+        && incoming().id == existing().id
+        && incoming().groupId == existing().groupId
+        && incoming().uid == existing().uid
+        && incoming().profileId == existing().profileId
+        && incoming().joinedAt == existing().joinedAt
+        && (
+          isAdmin() ||
+          (isGroupAdmin(existing().groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'muted']))
+        );
+      allow delete: if isVerified() && isValidId(memberDocId) && (existing().uid == request.auth.uid || isGroupAdmin(existing().groupId) || isAdmin());
+    }
+
+    // Collection: /group_messages/{messageId}
+    match /group_messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (canReadGroup(existing().groupId) || isAdmin());
+      allow list: if isSignedIn() && resource.data.groupId is string && (canReadGroup(resource.data.groupId) || isAdmin());
+      allow create: if isVerified() && isValidId(messageId)
+        && isValidGroupMessage(incoming(), messageId)
+        && incoming().authorUid == request.auth.uid
+        && incoming().deleted == false
+        && incoming().likesCount == 0
+        && incoming().replyCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isGroupMember(incoming().groupId)
+        && get(/databases/$(database)/documents/group_members/$(incoming().groupId + '_' + request.auth.uid)).data.muted == false;
+      allow update: if isVerified() && isValidId(messageId)
+        && isValidGroupMessage(incoming(), messageId)
+        && incoming().id == existing().id
+        && incoming().clientMsgId == existing().clientMsgId
+        && incoming().groupId == existing().groupId
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().authorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'deleted', 'updatedAt'])) ||
+          (isGroupAdmin(existing().groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'updatedAt'])) ||
+          (isGroupMember(existing().groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'replyCount', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(messageId);
+    }
+
+    // Collection: /notifications/{notificationId}
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (existing().recipientUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(notificationId)
+        && isValidNotificationItem(incoming(), notificationId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().read == false
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(notificationId)
+        && isValidNotificationItem(incoming(), notificationId)
+        && incoming().id == existing().id
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().actorUid == existing().actorUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().recipientUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
+        );
+      allow delete: if isVerified() && isValidId(notificationId) && (existing().recipientUid == request.auth.uid || isAdmin());
     }
 
     // Collection: /wallets/{userId}
@@ -472,7 +843,7 @@ service cloud.firestore {
           isAdmin() ||
           (existing().recipientId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
         );
-      allow delete: if isVerified() && isValidId(messageId) && (existing().senderId == request.auth.uid || existing().recipientId == request.auth.uid || isAdmin());
+      allow delete: if isAdmin() && isValidId(messageId);
     }
 
     // Collection: /shorts/{shortId}
@@ -680,7 +1051,7 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
-    // Collection: /age_verification/{userId} (Strict PII: owner/admin only, never public)
+    // Collection: /age_verification/{userId}
     match /age_verification/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -737,7 +1108,7 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(friendshipId) && (existing().userAId == request.auth.uid || existing().userBId == request.auth.uid || isAdmin());
     }
 
-    // Collection: /blocked_users/{blockId} (Private safety control)
+    // Collection: /blocked_users/{blockId}
     match /blocked_users/{blockId} {
       allow get: if isValidId(blockId) && isSignedIn() && (existing().blockerUid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.blockerUid == request.auth.uid || isAdmin());

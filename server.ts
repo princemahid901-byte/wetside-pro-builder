@@ -8,6 +8,7 @@ import multer from "multer";
 import dotenv from "dotenv";
 import crypto from "crypto";
 import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
+import { detectTextLanguageCode, getCountryFlag, getCountryLanguageInfo } from "./src/utils/countryFlags.ts";
 
 dotenv.config();
 
@@ -18,9 +19,36 @@ const io = new Server(httpServer, {
     origin: "*",
     methods: ["GET", "POST"],
   },
+  maxHttpBufferSize: 1e6, // 1 MB socket payload cap prevents memory spikes
+  perMessageDeflate: {
+    threshold: 1024, // Compress WebSocket frames > 1KB to save bandwidth
+  },
+  pingInterval: 25000,
+  pingTimeout: 20000,
 });
 
 app.use(express.json({ limit: "15mb" }));
+
+// Server telemetry & performance counters (no external secrets exposed)
+const serverStartedAt = Date.now();
+let rateLimitedCount = 0;
+let duplicateBlockedCount = 0;
+let serverErrorCount = 0;
+let activeSocketConnections = 0;
+let peakConcurrentUsers = 0;
+const apiLatencySamples: number[] = [];
+
+app.use("/api", (req, res, next) => {
+  const start = performance.now();
+  res.on("finish", () => {
+    const duration = Math.round(performance.now() - start);
+    apiLatencySamples.push(duration);
+    if (apiLatencySamples.length > 200) apiLatencySamples.shift();
+    if (res.statusCode >= 500) serverErrorCount += 1;
+    if (res.statusCode === 429) rateLimitedCount += 1;
+  });
+  next();
+});
 
 // Directories for real video uploads & persistent backend state
 const UPLOAD_DIR = path.resolve(process.cwd(), "uploads", "videos");
@@ -57,7 +85,7 @@ const dmUpload = multer({
   limits: { fileSize: 40 * 1024 * 1024 }, // 40 MB DM photo/video upload limit
 });
 
-// Initialize Google GenAI
+// Initialize Google GenAI clients
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || "",
   httpOptions: {
@@ -66,6 +94,28 @@ const ai = new GoogleGenAI({
     },
   },
 });
+
+const liveAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || "",
+  apiVersion: "v1beta",
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || "",
+  apiVersion: "v1beta",
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
+const ALLOWED_AI_VOICES = new Set(["Zephyr", "Kore", "Puck", "Fenrir", "Charon"]);
 
 // --- AUTOMATED CONTENT SAFETY & MODERATION ---
 const BLOCKED_CONTENT_PATTERNS = [
@@ -316,10 +366,126 @@ interface BlockedUserRecord {
 interface ModerationReport {
   id: string;
   reporterId: string;
-  targetType: "video" | "short" | "livestream" | "user" | "message";
+  targetType: "video" | "short" | "livestream" | "user" | "message" | "global_message" | "reply" | "group" | "group_message";
   targetId: string;
   reason: string;
   status: "pending" | "approved_safe" | "removed";
+  createdAt: string;
+}
+
+interface GlobalCommunityMessageRecord {
+  id: string;
+  clientMsgId: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  videoUrl?: string;
+  language: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  replyCount: number;
+  deleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface CommunityMessageReplyRecord {
+  id: string;
+  clientMsgId: string;
+  parentType: "global" | "group";
+  parentMessageId: string;
+  groupId?: string;
+  replyPreview?: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  language: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  deleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface GlobalCommunityGroupRecord {
+  id: string;
+  name: string;
+  description: string;
+  avatar: string;
+  country: string;
+  language: string;
+  visibility: "public" | "private";
+  createdByUid: string;
+  createdByProfileId: string;
+  memberCount: number;
+  inviteCode?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface GlobalGroupMemberRecord {
+  id: string;
+  groupId: string;
+  uid: string;
+  profileId: string;
+  name: string;
+  avatar: string;
+  country: string;
+  role: "admin" | "moderator" | "member";
+  muted: boolean;
+  unreadCount: number;
+  joinedAt: string;
+}
+
+interface GlobalGroupMessageRecord {
+  id: string;
+  clientMsgId: string;
+  groupId: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  language: string;
+  replyToMessageId?: string;
+  replyPreview?: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  replyCount: number;
+  deleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface CommunityNotificationRecord {
+  id: string;
+  recipientUid: string;
+  actorUid: string;
+  actorName: string;
+  actorProfileId?: string;
+  actorAvatar?: string;
+  type: "reply" | "reaction" | "like" | "group_message" | "group_invite" | "friend_request" | "system";
+  title: string;
+  body: string;
+  targetId?: string;
+  groupId?: string;
+  read: boolean;
   createdAt: string;
 }
 
@@ -580,7 +746,17 @@ const blockedUsersStore: BlockedUserRecord[] = [];
 const suspendedAccountsStore = new Map<string, { userId: string; reason: string; suspendedAt: string }>();
 const rateLimitBuckets = new Map<string, number[]>();
 
-// Promotional Homepage Preview, Separate Ad Banner & Auto-Rotating Carousel Store
+// Global Friends International Community Stores (persisted to disk & synced with Firestore)
+const globalMessagesStore: GlobalCommunityMessageRecord[] = [];
+const messageRepliesStore: CommunityMessageReplyRecord[] = [];
+const globalGroupsStore: GlobalCommunityGroupRecord[] = [];
+const groupMembersStore: GlobalGroupMemberRecord[] = [];
+const groupMessagesStore: GlobalGroupMessageRecord[] = [];
+const communityNotificationsStore: CommunityNotificationRecord[] = [];
+const mutedUsersMap = new Map<string, string[]>(); // viewerId -> mutedTargetIds[]
+const processedClientMsgIds = new Map<string, string>(); // clientMsgId -> recordId
+
+// Homepage Preview Store (Ad-Free: advertisement banner & ad carousel permanently disabled)
 const promotionsStore = {
   preview: {
     enabled: true,
@@ -594,54 +770,17 @@ const promotionsStore = {
     updatedAt: new Date().toISOString(),
   },
   banner: {
-    enabled: true,
-    sponsorLabel: "100% Free Global Platform · 18+ Verified",
-    title: "Free 1-on-1 Video Calls, 5+ Multiplayer Lounge & Global Friends",
-    subtitle: "Connect face-to-face worldwide with privacy-first messaging, Google Sign-In, and zero payments or subscriptions.",
-    imageUrl: "/assets/aistudio/preview_brand_16x9.jpg",
+    enabled: false,
+    sponsorLabel: "",
+    title: "",
+    subtitle: "",
+    imageUrl: "",
     ctaLabel: "Start Free Video Call",
     ctaTab: "chat",
     accentTheme: "purple",
     updatedAt: new Date().toISOString(),
   },
-  carousel: [
-    {
-      id: "ad-slide-1",
-      title: "Discover Global Friends by Profile ID",
-      subtitle: "Search profiles instantly by @username or unique Profile ID like ORI-100001.",
-      sponsor: "Global Friends Hub",
-      category: "Discovery",
-      imageUrl: "/assets/aistudio/preview_creators_16x9.jpg",
-      ctaLabel: "Explore Friends",
-      ctaTab: "friends",
-      active: true,
-      createdAt: new Date().toISOString(),
-    },
-    {
-      id: "ad-slide-2",
-      title: "Real-Time Multilingual 1-on-1 & Group Calling",
-      subtitle: "Switch seamlessly between peer-to-peer random chat and 5+ Multiplayer Live Video Rooms.",
-      sponsor: "OrioLiveCall Live Engine",
-      category: "Video Calls",
-      imageUrl: "/assets/aistudio/preview_livecall_16x9.jpg",
-      ctaLabel: "Start Video Chat",
-      ctaTab: "chat",
-      active: true,
-      createdAt: new Date().toISOString(),
-    },
-    {
-      id: "ad-slide-3",
-      title: "Free Public Videos & Privacy-First Messaging",
-      subtitle: "Watch free community videos and control who can message you or see your online status.",
-      sponsor: "Free Video Hub",
-      category: "Streaming",
-      imageUrl: "/assets/aistudio/preview_brand_16x9.jpg",
-      ctaLabel: "Browse Free Videos",
-      ctaTab: "videos",
-      active: true,
-      createdAt: new Date().toISOString(),
-    },
-  ],
+  carousel: [] as Array<any>,
 };
 
 // Load persisted state if exists
@@ -700,18 +839,9 @@ try {
         if (blockedTargets.has(nextPreview.ctaTab)) nextPreview.ctaTab = "chat";
         promotionsStore.preview = nextPreview;
       }
-      if (raw.promotions.banner) {
-        const loadedBanner = { ...promotionsStore.banner, ...raw.promotions.banner };
-        if (!blockedTargets.has(loadedBanner.ctaTab)) {
-          promotionsStore.banner = loadedBanner;
-        }
-      }
-      if (Array.isArray(raw.promotions.carousel) && raw.promotions.carousel.length > 0) {
-        const filteredSlides = raw.promotions.carousel.filter((s: any) => !blockedTargets.has(s?.ctaTab));
-        if (filteredSlides.length > 0) {
-          promotionsStore.carousel = filteredSlides;
-        }
-      }
+      // Keep advertisements & sponsored carousels removed even when restoring older snapshots
+      promotionsStore.banner.enabled = false;
+      promotionsStore.carousel = [];
     }
     if (Array.isArray(raw.callRatings)) {
       callRatingsStore.push(...raw.callRatings);
@@ -737,49 +867,378 @@ try {
     if (Array.isArray(raw.suspendedAccounts)) {
       for (const [k, v] of raw.suspendedAccounts) suspendedAccountsStore.set(k, v);
     }
+    if (Array.isArray(raw.globalMessages)) {
+      globalMessagesStore.push(...raw.globalMessages);
+    }
+    if (Array.isArray(raw.messageReplies)) {
+      messageRepliesStore.push(...raw.messageReplies);
+    }
+    if (Array.isArray(raw.globalGroups)) {
+      globalGroupsStore.push(...raw.globalGroups);
+    }
+    if (Array.isArray(raw.groupMembers)) {
+      groupMembersStore.push(...raw.groupMembers);
+    }
+    if (Array.isArray(raw.groupMessages)) {
+      groupMessagesStore.push(...raw.groupMessages);
+    }
+    if (Array.isArray(raw.communityNotifications)) {
+      communityNotificationsStore.push(...raw.communityNotifications);
+    }
+    if (Array.isArray(raw.mutedUsers)) {
+      for (const [k, v] of raw.mutedUsers) mutedUsersMap.set(k, v);
+    }
+    if (Array.isArray(raw.processedClientMsgIds)) {
+      for (const [k, v] of raw.processedClientMsgIds) processedClientMsgIds.set(k, v);
+    }
   }
 } catch (err) {
   console.warn("Could not restore state file (starting fresh):", err);
 }
 
+// Seed initial Global Friends international community content ONLY if empty (never overwrites existing records)
+if (globalMessagesStore.length === 0) {
+  const now = Date.now();
+  globalMessagesStore.push(
+    {
+      id: "gm-seed-1",
+      clientMsgId: "seed-gm-1",
+      authorUid: "creator-1",
+      authorProfileId: "ORI-100001",
+      authorName: "Sophia Vance",
+      authorUsername: "@sophia_tokyo",
+      authorAvatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+      authorCountry: "Japan",
+      text: "Konbanwa from Tokyo! Welcome everyone to the Global Friends international feed. Drop your country and say hello!",
+      language: "en",
+      likesCount: 4,
+      likedBy: ["creator-2", "creator-3"],
+      reactions: { "🌍": ["creator-2", "creator-3"], "❤️": ["creator-2"] },
+      replyCount: 1,
+      deleted: false,
+      createdAt: new Date(now - 3600_000 * 3).toISOString(),
+      updatedAt: new Date(now - 3600_000 * 3).toISOString(),
+    },
+    {
+      id: "gm-seed-2",
+      clientMsgId: "seed-gm-2",
+      authorUid: "creator-2",
+      authorProfileId: "ORI-100002",
+      authorName: "Anika Rahman",
+      authorUsername: "@anika_dhaka",
+      authorAvatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150",
+      authorCountry: "Bangladesh",
+      text: "শুভ সন্ধ্যা সবাইকে! Greetings from Dhaka, Bangladesh! Looking forward to connecting with music & language friends worldwide.",
+      language: "bn",
+      likesCount: 5,
+      likedBy: ["creator-1", "creator-3"],
+      reactions: { "❤️": ["creator-1"], "🔥": ["creator-3"] },
+      replyCount: 1,
+      deleted: false,
+      createdAt: new Date(now - 3600_000 * 1.5).toISOString(),
+      updatedAt: new Date(now - 3600_000 * 1.5).toISOString(),
+    },
+    {
+      id: "gm-seed-3",
+      clientMsgId: "seed-gm-3",
+      authorUid: "creator-3",
+      authorProfileId: "ORI-100003",
+      authorName: "Jessica Miller",
+      authorUsername: "@jessica_nyc",
+      authorAvatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150",
+      authorCountry: "United States",
+      text: "Morning coffee in New York! Which international group chat should we host our weekend cultural meetup in?",
+      language: "en",
+      likesCount: 2,
+      likedBy: ["creator-1"],
+      reactions: { "👍": ["creator-1"] },
+      replyCount: 0,
+      deleted: false,
+      createdAt: new Date(now - 1800_000).toISOString(),
+      updatedAt: new Date(now - 1800_000).toISOString(),
+    }
+  );
+  messageRepliesStore.push(
+    {
+      id: "rep-seed-1",
+      clientMsgId: "seed-rep-1",
+      parentType: "global",
+      parentMessageId: "gm-seed-1",
+      authorUid: "creator-2",
+      authorProfileId: "ORI-100002",
+      authorName: "Anika Rahman",
+      authorUsername: "@anika_dhaka",
+      authorAvatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150",
+      authorCountry: "Bangladesh",
+      text: "Hello Sophia! Excited to join from Dhaka — love the Tokyo community energy!",
+      language: "en",
+      likesCount: 1,
+      likedBy: ["creator-1"],
+      reactions: { "❤️": ["creator-1"] },
+      deleted: false,
+      createdAt: new Date(now - 3600_000 * 2.5).toISOString(),
+      updatedAt: new Date(now - 3600_000 * 2.5).toISOString(),
+    },
+    {
+      id: "rep-seed-2",
+      clientMsgId: "seed-rep-2",
+      parentType: "global",
+      parentMessageId: "gm-seed-2",
+      authorUid: "creator-3",
+      authorProfileId: "ORI-100003",
+      authorName: "Jessica Miller",
+      authorUsername: "@jessica_nyc",
+      authorAvatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150",
+      authorCountry: "United States",
+      text: "Warm greetings from NYC Anika! Let us do a live jam session soon.",
+      language: "en",
+      likesCount: 1,
+      likedBy: ["creator-2"],
+      reactions: { "🔥": ["creator-2"] },
+      deleted: false,
+      createdAt: new Date(now - 3600_000).toISOString(),
+      updatedAt: new Date(now - 3600_000).toISOString(),
+    }
+  );
+}
+
+if (globalGroupsStore.length === 0) {
+  const nowIso = new Date().toISOString();
+  globalGroupsStore.push(
+    {
+      id: "grp-world-exchange",
+      name: "World Language & Culture Exchange",
+      description: "Practice English, Bengali, Japanese, Spanish, and meet friends across borders.",
+      avatar: "https://images.unsplash.com/photo-1529156069898-49953e39b3ac?w=200",
+      country: "International",
+      language: "Multi",
+      visibility: "public",
+      createdByUid: "creator-1",
+      createdByProfileId: "ORI-100001",
+      memberCount: 3,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: "grp-dhaka-tokyo",
+      name: "Dhaka · Tokyo Music & Travel Lounge",
+      description: "Acoustic sessions, street food guides, and city photography tips.",
+      avatar: "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=200",
+      country: "Bangladesh",
+      language: "en/bn",
+      visibility: "public",
+      createdByUid: "creator-2",
+      createdByProfileId: "ORI-100002",
+      memberCount: 2,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: "grp-creators-vip",
+      name: "Global Founders & VIP Circle",
+      description: "Private invite-only room for verified community hosts and moderators.",
+      avatar: "https://images.unsplash.com/photo-1522071820081-009f0129c71c?w=200",
+      country: "United States",
+      language: "en",
+      visibility: "private",
+      createdByUid: "creator-3",
+      createdByProfileId: "ORI-100003",
+      memberCount: 1,
+      inviteCode: "ORIO-VIP-2026",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+  );
+  groupMembersStore.push(
+    {
+      id: "grp-world-exchange_creator-1",
+      groupId: "grp-world-exchange",
+      uid: "creator-1",
+      profileId: "ORI-100001",
+      name: "Sophia Vance",
+      avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+      country: "Japan",
+      role: "admin",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    },
+    {
+      id: "grp-world-exchange_creator-2",
+      groupId: "grp-world-exchange",
+      uid: "creator-2",
+      profileId: "ORI-100002",
+      name: "Anika Rahman",
+      avatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150",
+      country: "Bangladesh",
+      role: "member",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    },
+    {
+      id: "grp-world-exchange_creator-3",
+      groupId: "grp-world-exchange",
+      uid: "creator-3",
+      profileId: "ORI-100003",
+      name: "Jessica Miller",
+      avatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150",
+      country: "United States",
+      role: "moderator",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    },
+    {
+      id: "grp-dhaka-tokyo_creator-2",
+      groupId: "grp-dhaka-tokyo",
+      uid: "creator-2",
+      profileId: "ORI-100002",
+      name: "Anika Rahman",
+      avatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150",
+      country: "Bangladesh",
+      role: "admin",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    },
+    {
+      id: "grp-dhaka-tokyo_creator-1",
+      groupId: "grp-dhaka-tokyo",
+      uid: "creator-1",
+      profileId: "ORI-100001",
+      name: "Sophia Vance",
+      avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+      country: "Japan",
+      role: "member",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    },
+    {
+      id: "grp-creators-vip_creator-3",
+      groupId: "grp-creators-vip",
+      uid: "creator-3",
+      profileId: "ORI-100003",
+      name: "Jessica Miller",
+      avatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150",
+      country: "United States",
+      role: "admin",
+      muted: false,
+      unreadCount: 0,
+      joinedAt: nowIso,
+    }
+  );
+  groupMessagesStore.push({
+    id: "gmsg-seed-1",
+    clientMsgId: "seed-gmsg-1",
+    groupId: "grp-world-exchange",
+    authorUid: "creator-1",
+    authorProfileId: "ORI-100001",
+    authorName: "Sophia Vance",
+    authorUsername: "@sophia_tokyo",
+    authorAvatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+    authorCountry: "Japan",
+    text: "Welcome to World Language Exchange! Introduce yourself and reply directly to any message here.",
+    language: "en",
+    likesCount: 2,
+    likedBy: ["creator-2"],
+    reactions: { "🌍": ["creator-2"] },
+    replyCount: 0,
+    deleted: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+}
+
+const STATE_TEMP_FILE = path.join(DATA_DIR, "oriolivecall-state.json.tmp");
 let persistTimer: NodeJS.Timeout | null = null;
+let persistInFlight = false;
+let persistPending = false;
+
+function buildPersistSnapshot() {
+  return {
+    wallets: Array.from(userWallets.entries()),
+    videos: videosStore,
+    liveStreams: liveStreamsStore,
+    subscriptions: subscriptionsStore,
+    livePasses: livePassesStore,
+    follows: Array.from(followsStore.entries()),
+    watchHistory: Array.from(watchHistoryStore.entries()),
+    savedVideos: Array.from(savedVideosStore.entries()),
+    privacy: Array.from(userPrivacyStore.entries()),
+    approvedRequesters: Array.from(approvedRequestersStore.entries()),
+    reports: reportsStore,
+    messages: messagesStore.slice(0, 5000),
+    paymentMethods: Array.from(paymentMethodsStore.entries()),
+    profileDirectory: profileDirectoryStore,
+    nextProfileSeq,
+    promotions: promotionsStore,
+    callRatings: callRatingsStore.slice(0, 300),
+    videoSessions: videoSessionsStore.slice(0, 300),
+    userPreferences: Array.from(userPreferencesStore.entries()),
+    ageVerifications: Array.from(ageVerificationStore.entries()),
+    friendRequests: friendRequestsStore.slice(0, 500),
+    friendships: friendshipsStore.slice(0, 500),
+    blockedUsersRecords: blockedUsersStore.slice(0, 500),
+    suspendedAccounts: Array.from(suspendedAccountsStore.entries()),
+    globalMessages: globalMessagesStore.slice(0, 5000),
+    messageReplies: messageRepliesStore.slice(0, 5000),
+    globalGroups: globalGroupsStore.slice(0, 300),
+    groupMembers: groupMembersStore.slice(0, 2000),
+    groupMessages: groupMessagesStore.slice(0, 5000),
+    communityNotifications: communityNotificationsStore.slice(0, 1200),
+    mutedUsers: Array.from(mutedUsersMap.entries()),
+    processedClientMsgIds: Array.from(processedClientMsgIds.entries()).slice(-2000),
+  };
+}
+
+async function flushPersistAsync() {
+  if (persistInFlight) {
+    persistPending = true;
+    return;
+  }
+  persistInFlight = true;
+  try {
+    const serialized = JSON.stringify(buildPersistSnapshot());
+    await fs.promises.writeFile(STATE_TEMP_FILE, serialized, "utf8");
+    await fs.promises.rename(STATE_TEMP_FILE, STATE_FILE);
+  } catch (err) {
+    console.error("Failed to persist state:", err);
+  } finally {
+    persistInFlight = false;
+    if (persistPending) {
+      persistPending = false;
+      schedulePersist();
+    }
+  }
+}
+
 function schedulePersist() {
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    try {
-      const snapshot = {
-        wallets: Array.from(userWallets.entries()),
-        videos: videosStore,
-        liveStreams: liveStreamsStore,
-        subscriptions: subscriptionsStore,
-        livePasses: livePassesStore,
-        follows: Array.from(followsStore.entries()),
-        watchHistory: Array.from(watchHistoryStore.entries()),
-        savedVideos: Array.from(savedVideosStore.entries()),
-        privacy: Array.from(userPrivacyStore.entries()),
-        approvedRequesters: Array.from(approvedRequestersStore.entries()),
-        reports: reportsStore,
-        messages: messagesStore.slice(0, 500),
-        paymentMethods: Array.from(paymentMethodsStore.entries()),
-        profileDirectory: profileDirectoryStore,
-        nextProfileSeq,
-        promotions: promotionsStore,
-        callRatings: callRatingsStore.slice(0, 300),
-        videoSessions: videoSessionsStore.slice(0, 300),
-        userPreferences: Array.from(userPreferencesStore.entries()),
-        ageVerifications: Array.from(ageVerificationStore.entries()),
-        friendRequests: friendRequestsStore.slice(0, 500),
-        friendships: friendshipsStore.slice(0, 500),
-        blockedUsersRecords: blockedUsersStore.slice(0, 500),
-        suspendedAccounts: Array.from(suspendedAccountsStore.entries()),
-      };
-      fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot, null, 2), "utf8");
-    } catch (err) {
-      console.error("Failed to persist state:", err);
-    }
-  }, 400);
+    void flushPersistAsync();
+  }, 600);
 }
+
+// Periodic background memory hygiene (prevents unbounded Map growth under heavy multi-user traffic)
+setInterval(() => {
+  const cutoff = Date.now() - 5 * 60_000;
+  for (const [key, timestamps] of rateLimitBuckets.entries()) {
+    const active = timestamps.filter((t) => t >= cutoff);
+    if (active.length === 0) {
+      rateLimitBuckets.delete(key);
+    } else if (active.length !== timestamps.length) {
+      rateLimitBuckets.set(key, active);
+    }
+  }
+  while (processedClientMsgIds.size > 10000) {
+    const firstKey = processedClientMsgIds.keys().next().value;
+    if (!firstKey) break;
+    processedClientMsgIds.delete(firstKey);
+  }
+}, 60_000).unref();
 
 function getOrCreateWallet(rawId?: string): WalletAccount {
   const userId = rawId && rawId.trim() !== "" && rawId !== "undefined" ? rawId : "guest-user";
@@ -808,7 +1267,7 @@ function getOrCreateWallet(rawId?: string): WalletAccount {
 function getPrivacy(userId: string): UserPrivacySettings {
   if (!userPrivacyStore.has(userId)) {
     userPrivacyStore.set(userId, {
-      messagingPrivacy: "followers", // Privacy-first default: prevents unsolicited inbox clutter
+      messagingPrivacy: "everyone", // Open platform: anyone can message & call anyone unless blocked
       allowUnsolicitedRequests: true,
       blockedUsers: [],
       showOnlineStatus: true,
@@ -971,10 +1430,14 @@ function allocateUniqueProfileId(
   requestedProfileId?: string,
   authorizedMigration?: boolean
 ): string {
+  // Strictly preserve existing permanent Profile ID across logins, logouts, refreshes, and edits
   const existing = profileDirectoryStore.find(
     (p) => p.accountKey === accountKey || p.id === accountKey || p.legacyUserId === accountKey
   );
   if (existing) {
+    if (existing.profileId && /^ORI-[0-9]{6,12}$/.test(existing.profileId)) {
+      return existing.profileId;
+    }
     if (
       authorizedMigration &&
       requestedProfileId &&
@@ -983,8 +1446,8 @@ function allocateUniqueProfileId(
     ) {
       existing.profileId = requestedProfileId;
       schedulePersist();
+      return existing.profileId;
     }
-    return existing.profileId;
   }
 
   let candidate =
@@ -997,6 +1460,78 @@ function allocateUniqueProfileId(
     nextProfileSeq += 1;
   }
   return candidate;
+}
+
+function resolveAndSavePermanentProfileId(params: {
+  accountKey: string;
+  requestedProfileId?: string;
+  name?: string;
+  username?: string;
+  country?: string;
+  avatar?: string;
+}): string {
+  const existing = profileDirectoryStore.find(
+    (p) =>
+      p.accountKey === params.accountKey ||
+      p.id === params.accountKey ||
+      p.legacyUserId === params.accountKey
+  );
+  if (existing?.profileId && /^ORI-[0-9]{6,12}$/.test(existing.profileId)) {
+    return existing.profileId;
+  }
+  const resolvedId = allocateUniqueProfileId(params.accountKey, params.requestedProfileId);
+  if (!existing) {
+    const cleanName = String(params.name || "Orio Member").trim().slice(0, 100);
+    profileDirectoryStore.push({
+      id: params.accountKey,
+      profileId: resolvedId,
+      accountKey: params.accountKey,
+      name: cleanName,
+      username:
+        params.username && String(params.username).trim()
+          ? String(params.username).trim().slice(0, 60)
+          : `@${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20) || "member"}_${resolvedId.slice(-4)}`,
+      country: String(params.country || "Global").slice(0, 80),
+      gender: "other",
+      avatar: String(params.avatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150").slice(0, 500),
+      bio: "Verified OrioLiveCall Member",
+      creatorBadge: true,
+      online: true,
+      subscribersCount: 0,
+      monthlyPrice: 14.99,
+      yearlyPrice: 119.99,
+      updatedAt: new Date().toISOString(),
+    });
+    schedulePersist();
+  }
+  return resolvedId;
+}
+
+function isMutedByViewer(viewerId: string, targetId: string): boolean {
+  if (!viewerId || !targetId) return false;
+  const viewerAliases = getUserAliases(viewerId);
+  const targetAliases = getUserAliases(targetId);
+  for (const va of viewerAliases) {
+    const muted = mutedUsersMap.get(va) || [];
+    if (muted.some((m) => targetAliases.has(m))) return true;
+  }
+  return false;
+}
+
+function createCommunityNotification(notif: Omit<CommunityNotificationRecord, "id" | "read" | "createdAt">) {
+  if (!notif.recipientUid || notif.recipientUid === notif.actorUid) return null;
+  if (isMutuallyBlocked(notif.recipientUid, notif.actorUid)) return null;
+  const record: CommunityNotificationRecord = {
+    ...notif,
+    id: `NTF-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    read: false,
+    createdAt: new Date().toISOString(),
+  };
+  communityNotificationsStore.unshift(record);
+  if (communityNotificationsStore.length > 1000) communityNotificationsStore.pop();
+  schedulePersist();
+  io.to(record.recipientUid).emit("community-notification", record);
+  return record;
 }
 
 function maskAccountIdentifier(raw: string, methodType: PaymentMethodRecord["methodType"]): string {
@@ -1097,10 +1632,39 @@ function hasLiveAccess(stream: LiveStreamRecord, viewerId?: string): boolean {
   );
 }
 
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    status: "healthy",
+    uptimeSec: Math.round((Date.now() - serverStartedAt) / 1000),
+    onlineUsers: onlineUsers.size,
+    activeSockets: activeSocketConnections,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // --- GEMINI AI ROUTES ---
 app.post("/api/gemini/icebreaker", async (req, res) => {
+  const { partnerCountry, topic } = req.body || {};
+  const countryLabel = String(partnerCountry || "around the world");
+  const fallbackIcebreakers = [
+    {
+      english: `What is one favorite local food or café spot in ${countryLabel} you recommend?`,
+      bengali: `${countryLabel}-এর কোন পছন্দের খাবার বা জায়গাটি আপনি সবার জন্য সাজেস্ট করবেন?`,
+    },
+    {
+      english: "What kind of music, movies, or hobbies do you enjoy on weekends?",
+      bengali: "ছুটির দিনে আপনি কোন ধরনের গান, সিনেমা বা শখ উপভোগ করেন?",
+    },
+    {
+      english: "If you could travel anywhere tomorrow, which city would you pick first?",
+      bengali: "আগামীকাল যেকোনো জায়গায় ঘুরতে যেতে পারলে প্রথমে কোন শহরে যাবেন?",
+    },
+  ];
   try {
-    const { partnerCountry, topic } = req.body;
+    if (!process.env.GEMINI_API_KEY) {
+      return res.json(fallbackIcebreakers);
+    }
     const response = await ai.models.generateContent({
       model: "gemini-4-hydrogen",
       contents: `Generate 3 fun, friendly, and respectful icebreaker questions in both English and Bengali for a live video chat with someone from ${partnerCountry || "anywhere"}. Topic: ${topic || "general introduction"}. Format as JSON array of objects with 'english' and 'bengali' keys.`,
@@ -1109,25 +1673,49 @@ app.post("/api/gemini/icebreaker", async (req, res) => {
       },
     });
     const text = response.text || "[]";
-    res.json(JSON.parse(text));
+    const parsed = JSON.parse(text);
+    res.json(Array.isArray(parsed) && parsed.length > 0 ? parsed : fallbackIcebreakers);
   } catch (error: any) {
-    console.error("Gemini icebreaker error:", error);
-    res.status(500).json({ error: error.message || "Failed to generate icebreakers" });
+    console.warn("Gemini icebreaker fallback used:", error?.message || error);
+    res.json(fallbackIcebreakers);
   }
 });
 
 app.post("/api/gemini/talk", async (req, res) => {
+  const { message, partnerCountry, language, preferredLanguage, voiceName, history } = req.body || {};
+  if (!message || typeof message !== "string") {
+    return res.status(400).json({ error: "Message text is required" });
+  }
+
+  const safeCountry = String(partnerCountry || "Global").trim().slice(0, 80);
+  const countryFlag = getCountryFlag(safeCountry);
+  const uiLang: "en" | "bn" = language === "bn" ? "bn" : "en";
+  const selectedLangOverride = typeof preferredLanguage === "string" && preferredLanguage.trim() && preferredLanguage !== "auto"
+    ? preferredLanguage.trim().slice(0, 40)
+    : null;
+  const countryLangInfo = getCountryLanguageInfo(safeCountry, uiLang);
+  const requestedVoice = ALLOWED_AI_VOICES.has(String(voiceName)) ? String(voiceName) : "Zephyr";
+
+  const targetLangInstruction = selectedLangOverride
+    ? `Always reply fluently and naturally in ${selectedLangOverride}.`
+    : safeCountry && !["global", "worldwide", "all", "international"].includes(safeCountry.toLowerCase())
+      ? `Detect the exact language of the caller's latest message and reply fluently in that exact same language (supporting ALL world languages including Bengali, English, Hindi, Arabic, Spanish, French, Urdu, Japanese, Korean, Chinese, Russian, German, Portuguese, Turkish, Indonesian, Malay, Thai, Vietnamese, Italian, Dutch, Polish, Nepali, etc.). If the message is ambiguous or just a short greeting, reply naturally in ${countryLangInfo.languageName} (the language of ${safeCountry}).`
+      : `Automatically detect the exact language of the caller's latest message and respond naturally in that exact same language — you fluently support ALL country languages worldwide (Bengali, English, Hindi, Arabic, Spanish, French, Urdu, Japanese, Korean, Mandarin Chinese, Russian, German, Portuguese, Turkish, Indonesian, Malay, Thai, Vietnamese, Italian, Dutch, Polish, Swahili, Persian, Greek, etc.).`;
+
+  const fallbackReply =
+    uiLang === "bn"
+      ? `হ্যালো! ${countryFlag} ${safeCountry} থেকে আপনার সাথে কথা বলে খুব ভালো লাগছে — "${message.slice(0, 60)}" দারুণ বলেছেন!`
+      : `Hello from ${countryFlag} ${safeCountry}! Great talking with you — I really enjoyed what you shared.`;
+
   try {
-    const { message, partnerCountry, language, history } = req.body;
-    if (!message || typeof message !== "string") {
-      return res.status(400).json({ error: "Message text is required" });
+    if (!process.env.GEMINI_API_KEY) {
+      return res.json({ reply: fallbackReply, audioBase64: null, audioMimeType: null, countryFlag, languageName: countryLangInfo.languageName });
     }
 
-    const targetLang = language === "bn" ? "Bengali and English" : "English (with friendly Bengali greeting when appropriate)";
-    const systemPrompt = `You are a friendly, warm, human-like Global Conversation Partner from ${partnerCountry || "around the world"} on OrioLiveCall live video chat. Speak naturally in ${targetLang}. Keep responses conversational, engaging, and concise (2-3 sentences max) so it feels like a real live call.`;
+    const systemPrompt = `You are a friendly, warm, human-like Global Conversation Partner from ${countryFlag} ${safeCountry} on OrioLiveCall live video chat. ${targetLangInstruction} Keep responses conversational, engaging, culturally respectful, and concise (2-3 sentences max) so it feels like a real live call.`;
 
     const contextLines = Array.isArray(history)
-      ? history.slice(-6).map((h: any) => `${h.role === "user" ? "Caller" : "Partner"}: ${h.text}`).join("\n")
+      ? history.slice(-6).map((h: any) => `${h.role === "user" ? "Caller" : "Partner"}: ${String(h.text || "").slice(0, 400)}`).join("\n")
       : "";
 
     const promptText = contextLines
@@ -1140,33 +1728,62 @@ app.post("/api/gemini/talk", async (req, res) => {
       config: { systemInstruction: systemPrompt },
     });
 
-    const replyText = (textResp.text || "Hello! It is great to talk with you from across the world!").trim();
+    const replyText = (textResp.text || fallbackReply).trim();
+    const detectedLang = detectTextLanguageCode(replyText, safeCountry, uiLang);
 
     let audioBase64: string | null = null;
     try {
-      const ttsResp = await ai.models.generateContent({
+      const ttsResp = await audioAi.interactions.create({
         model: "gemini-3.8-flash-lite-tts",
-        contents: [{ role: "user", parts: [{ text: replyText }] }],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
+        input: [
+          {
+            type: "text",
+            text: replyText,
+            annotations: [{ type: "speech_metadata", style: "warm, friendly, natural live call tone" }],
           },
+        ],
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [{ language: detectedLang.languageCode, voice: requestedVoice }],
         },
+        store: false,
       });
-      audioBase64 = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || null;
-    } catch (ttsErr) {
-      console.warn("TTS generation fallback (text still returned):", ttsErr);
+      audioBase64 = ttsResp.output_audio?.data || null;
+    } catch (ttsErr: any) {
+      // Retry once without explicit language hint in case of an uncommon locale code
+      try {
+        const retryResp = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-lite-tts",
+          input: [{ type: "text", text: replyText }],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [{ voice: requestedVoice }],
+          },
+          store: false,
+        });
+        audioBase64 = retryResp.output_audio?.data || null;
+      } catch (retryErr: any) {
+        console.warn("TTS generation fallback (text still returned):", retryErr?.message || ttsErr?.message || retryErr);
+      }
     }
 
     res.json({
       reply: replyText,
       audioBase64,
       audioMimeType: audioBase64 ? "audio/wav" : null,
+      countryFlag,
+      languageName: detectedLang.languageName,
+      languageCode: detectedLang.languageCode,
     });
   } catch (error: any) {
-    console.error("Gemini talk error:", error);
-    res.status(500).json({ error: error.message || "Failed to generate AI talk response" });
+    console.warn("Gemini talk fallback used:", error?.message || error);
+    res.json({
+      reply: fallbackReply,
+      audioBase64: null,
+      audioMimeType: null,
+      countryFlag,
+      languageName: countryLangInfo.languageName,
+    });
   }
 });
 
@@ -2655,46 +3272,6 @@ app.post("/api/withdrawals/cancel", (req, res) => {
 });
 
 // --- PRIVACY-FIRST PRIVATE MESSAGING, GLOBAL FRIENDS & BLOCKS ---
-app.get("/api/privacy/:userId", (req, res) => {
-  res.json(getPrivacy(req.params.userId || "guest-user"));
-});
-
-app.post("/api/privacy/:userId", (req, res) => {
-  const userId = req.params.userId || "guest-user";
-  const current = getPrivacy(userId);
-  const {
-    messagingPrivacy,
-    allowUnsolicitedRequests,
-    showOnlineStatus,
-    showInGlobalFriends,
-    allowFriendRequests,
-  } = req.body || {};
-
-  if (["everyone", "friends", "followers", "subscribers", "nobody"].includes(messagingPrivacy)) {
-    current.messagingPrivacy = messagingPrivacy;
-  }
-  if (typeof allowUnsolicitedRequests === "boolean") {
-    current.allowUnsolicitedRequests = allowUnsolicitedRequests;
-  }
-  if (typeof showOnlineStatus === "boolean") {
-    current.showOnlineStatus = showOnlineStatus;
-  }
-  if (typeof showInGlobalFriends === "boolean") {
-    current.showInGlobalFriends = showInGlobalFriends;
-  }
-  if (typeof allowFriendRequests === "boolean") {
-    current.allowFriendRequests = allowFriendRequests;
-  }
-
-  userPrivacyStore.set(userId, current);
-  schedulePersist();
-  const visibleOnlineIds = Array.from(onlineUsers.keys()).filter(
-    (id) => findPrivacyForAliases(id).showOnlineStatus === true
-  );
-  io.emit("presence-update", { onlineUserIds: visibleOnlineIds });
-  res.json({ success: true, privacy: current });
-});
-
 app.post("/api/privacy/block", (req, res) => {
   const { userId, targetId, block, reason } = req.body || {};
   if (!userId || !targetId) return res.status(400).json({ error: "userId and targetId required" });
@@ -2747,6 +3324,46 @@ app.post("/api/privacy/block", (req, res) => {
   userPrivacyStore.set(userId, privacy);
   schedulePersist();
   res.json({ success: true, blockedUsers: privacy.blockedUsers });
+});
+
+app.get("/api/privacy/:userId", (req, res) => {
+  res.json(getPrivacy(req.params.userId || "guest-user"));
+});
+
+app.post("/api/privacy/:userId", (req, res) => {
+  const userId = req.params.userId || "guest-user";
+  const current = getPrivacy(userId);
+  const {
+    messagingPrivacy,
+    allowUnsolicitedRequests,
+    showOnlineStatus,
+    showInGlobalFriends,
+    allowFriendRequests,
+  } = req.body || {};
+
+  if (["everyone", "friends", "followers", "subscribers", "nobody"].includes(messagingPrivacy)) {
+    current.messagingPrivacy = messagingPrivacy;
+  }
+  if (typeof allowUnsolicitedRequests === "boolean") {
+    current.allowUnsolicitedRequests = allowUnsolicitedRequests;
+  }
+  if (typeof showOnlineStatus === "boolean") {
+    current.showOnlineStatus = showOnlineStatus;
+  }
+  if (typeof showInGlobalFriends === "boolean") {
+    current.showInGlobalFriends = showInGlobalFriends;
+  }
+  if (typeof allowFriendRequests === "boolean") {
+    current.allowFriendRequests = allowFriendRequests;
+  }
+
+  userPrivacyStore.set(userId, current);
+  schedulePersist();
+  const visibleOnlineIds = Array.from(onlineUsers.keys()).filter(
+    (id) => findPrivacyForAliases(id).showOnlineStatus === true
+  );
+  io.emit("presence-update", { onlineUserIds: visibleOnlineIds });
+  res.json({ success: true, privacy: current });
 });
 
 // --- GLOBAL FRIENDS DISCOVERY, FRIEND REQUESTS & RELATIONSHIPS ---
@@ -3023,17 +3640,19 @@ app.get("/api/messages/:userId?", (req, res) => {
   const userId = req.params.userId || "guest-user";
   const privacy = getPrivacy(userId);
   const blocked = new Set(privacy.blockedUsers);
+  const myAliases = getUserAliases(userId);
+  myAliases.add(userId);
 
   const userMsgs = messagesStore.filter(
     (m) =>
-      (m.senderId === userId || m.recipientId === userId) &&
+      (myAliases.has(m.senderId) || myAliases.has(m.recipientId)) &&
       !blocked.has(m.senderId) &&
       !isMutuallyBlocked(userId, m.senderId)
   );
 
   const accepted = userMsgs.filter((m) => !m.isRequest);
-  const requests = userMsgs.filter((m) => m.isRequest && m.recipientId === userId);
-  const unreadCount = accepted.filter((m) => m.recipientId === userId && !m.read).length;
+  const requests = userMsgs.filter((m) => m.isRequest && myAliases.has(m.recipientId));
+  const unreadCount = accepted.filter((m) => myAliases.has(m.recipientId) && !m.read).length;
 
   // Only reveal online status for users whose showOnlineStatus privacy permits it
   const visibleOnlineIds = Array.from(onlineUsers.keys()).filter((id) => {
@@ -3083,6 +3702,7 @@ app.get("/api/messages/media/:filename", (req, res) => {
       "Accept-Ranges": "bytes",
       "Content-Length": chunksize,
       "Content-Type": mime,
+      "Cache-Control": "public, max-age=86400",
     });
     fs.createReadStream(filePath, { start, end }).pipe(res);
     return;
@@ -3091,6 +3711,7 @@ app.get("/api/messages/media/:filename", (req, res) => {
   res.writeHead(200, {
     "Content-Length": fileSize,
     "Content-Type": mime,
+    "Cache-Control": "public, max-age=86400",
   });
   fs.createReadStream(filePath).pipe(res);
 });
@@ -3181,9 +3802,11 @@ app.post("/api/messages/request-action", (req, res) => {
       }
     }
   } else if (action === "block" || action === "decline") {
-    for (let i = messagesStore.length - 1; i >= 0; i--) {
-      if (messagesStore[i].recipientId === userId && messagesStore[i].senderId === senderId) {
-        messagesStore.splice(i, 1);
+    // Preserve messages permanently: mark declined requests read instead of deleting history
+    for (const m of messagesStore) {
+      if (m.recipientId === userId && m.senderId === senderId) {
+        m.read = true;
+        if (action === "decline") m.isRequest = false;
       }
     }
     if (action === "block") {
@@ -3206,8 +3829,10 @@ app.post("/api/messages/request-action", (req, res) => {
 
 app.post("/api/messages/mark-read", (req, res) => {
   const { userId, partnerId } = req.body;
+  const myAliases = getUserAliases(String(userId || ""));
+  myAliases.add(String(userId || ""));
   for (const m of messagesStore) {
-    if (m.recipientId === userId && (!partnerId || m.senderId === partnerId)) {
+    if (myAliases.has(m.recipientId) && (!partnerId || m.senderId === partnerId)) {
       m.read = true;
     }
   }
@@ -3215,16 +3840,12 @@ app.post("/api/messages/mark-read", (req, res) => {
   res.json({ success: true });
 });
 
-app.post("/api/messages/delete-thread", (req, res) => {
-  const { userId, partnerId } = req.body;
-  for (let i = messagesStore.length - 1; i >= 0; i--) {
-    const m = messagesStore[i];
-    if ((m.senderId === userId && m.recipientId === partnerId) || (m.senderId === partnerId && m.recipientId === userId)) {
-      messagesStore.splice(i, 1);
-    }
-  }
-  schedulePersist();
-  res.json({ success: true });
+app.post("/api/messages/delete-thread", (_req, res) => {
+  return res.status(403).json({
+    success: false,
+    protected: true,
+    error: "Messages are permanently saved and cannot be deleted.",
+  });
 });
 
 // --- SAFETY & MODERATION REPORTS + ACCOUNT SUSPENSION ---
@@ -3326,6 +3947,18 @@ app.post("/api/moderation/resolve", (req, res) => {
     } else if (rep.targetType === "short") {
       const idx = shortsStore.findIndex((s) => s.id === rep.targetId);
       if (idx >= 0) shortsStore.splice(idx, 1);
+    } else if (rep.targetType === "global_message") {
+      const gm = globalMessagesStore.find((m) => m.id === rep.targetId);
+      if (gm) {
+        gm.deleted = true;
+        io.emit("global-feed-deleted", { messageId: gm.id });
+      }
+    } else if (rep.targetType === "reply") {
+      const r = messageRepliesStore.find((x) => x.id === rep.targetId);
+      if (r) r.deleted = true;
+    } else if (rep.targetType === "group_message") {
+      const grpm = groupMessagesStore.find((m) => m.id === rep.targetId);
+      if (grpm) grpm.deleted = true;
     }
   } else {
     rep.status = "approved_safe";
@@ -3591,9 +4224,903 @@ app.post("/api/call-ratings", (req, res) => {
   res.json({ success: true, rating: record });
 });
 
+// --- GLOBAL FRIENDS INTERNATIONAL COMMUNITY FEED, REPLIES, GROUPS, NOTIFICATIONS & MONITORING ---
+app.get("/api/community/feed", (req, res) => {
+  const viewerId = String(req.query.viewerId || "").trim();
+  const country = String(req.query.country || "all").trim().toLowerCase();
+  const q = String(req.query.q || "").trim().toLowerCase();
+  const cursor = String(req.query.cursor || "").trim();
+  const limitNum = Math.min(50, Math.max(1, Number(req.query.limit) || 15));
+
+  const filtered = globalMessagesStore.filter((m) => {
+    if (m.deleted) return false;
+    if (viewerId && (isMutuallyBlocked(viewerId, m.authorUid) || isMutedByViewer(viewerId, m.authorUid))) {
+      return false;
+    }
+    const susp = isAccountSuspended(m.authorUid);
+    if (susp.suspended) return false;
+    if (country && country !== "all" && m.authorCountry.toLowerCase() !== country) return false;
+    if (q) {
+      const hay = `${m.authorName} ${m.authorUsername} ${m.authorProfileId} ${m.authorCountry} ${m.text}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  let startIndex = 0;
+  if (cursor) {
+    const idx = filtered.findIndex((m) => m.id === cursor);
+    if (idx >= 0) startIndex = idx + 1;
+  }
+
+  const pageItems = filtered.slice(startIndex, startIndex + limitNum);
+  const nextCursor = startIndex + limitNum < filtered.length ? pageItems[pageItems.length - 1]?.id || null : null;
+
+  const repliesByParent: Record<string, CommunityMessageReplyRecord[]> = {};
+  for (const msg of pageItems) {
+    repliesByParent[msg.id] = messageRepliesStore
+      .filter(
+        (r) =>
+          !r.deleted &&
+          r.parentType === "global" &&
+          r.parentMessageId === msg.id &&
+          (!viewerId || (!isMutuallyBlocked(viewerId, r.authorUid) && !isMutedByViewer(viewerId, r.authorUid)))
+      )
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  }
+
+  res.json({
+    items: pageItems,
+    repliesByParent,
+    nextCursor,
+    hasMore: Boolean(nextCursor),
+    totalAvailable: filtered.length,
+  });
+});
+
+app.post("/api/community/feed", (req, res) => {
+  const {
+    clientMsgId,
+    authorUid,
+    authorProfileId,
+    authorName,
+    authorUsername,
+    authorAvatar,
+    authorCountry,
+    text,
+    imageUrl,
+    videoUrl,
+    language,
+  } = req.body || {};
+
+  const cleanAuthor = String(authorUid || "").trim();
+  const cleanClientId = String(clientMsgId || `cmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+  const cleanText = String(text || "").trim();
+  const cleanImage = imageUrl ? String(imageUrl).trim().slice(0, 500) : undefined;
+  const cleanVideo = videoUrl ? String(videoUrl).trim().slice(0, 500) : undefined;
+
+  if (!cleanAuthor || cleanAuthor === "guest-user") {
+    return res.status(401).json({ error: "Please sign in with an authenticated account to post." });
+  }
+  if (!cleanText && !cleanImage && !cleanVideo) {
+    return res.status(400).json({ error: "Message text, photo, or video is required." });
+  }
+  if (cleanText.length > 2000) {
+    return res.status(400).json({ error: "Message exceeds 2,000 characters." });
+  }
+
+  const susp = isAccountSuspended(cleanAuthor);
+  if (susp.suspended) {
+    return res.status(403).json({ error: susp.reason || "Account suspended from community posting." });
+  }
+
+  // Idempotent duplicate protection
+  const existingId = processedClientMsgIds.get(`feed:${cleanAuthor}:${cleanClientId}`);
+  if (existingId) {
+    const existingMsg = globalMessagesStore.find((m) => m.id === existingId);
+    if (existingMsg) {
+      duplicateBlockedCount += 1;
+      return res.json({ success: true, deduplicated: true, message: existingMsg });
+    }
+  }
+
+  if (!checkRateLimit(`global-feed:${cleanAuthor}`, 20, 60_000)) {
+    return res.status(429).json({ error: "Rate limit exceeded. Please wait a moment before posting again." });
+  }
+
+  const mod = moderateText(cleanText);
+  if (!mod.ok) {
+    return res.status(400).json({ error: mod.reason });
+  }
+
+  const permanentProfileId = resolveAndSavePermanentProfileId({
+    accountKey: cleanAuthor,
+    requestedProfileId: authorProfileId ? String(authorProfileId) : undefined,
+    name: authorName,
+    username: authorUsername,
+    country: authorCountry,
+    avatar: authorAvatar,
+  });
+
+  const nowIso = new Date().toISOString();
+  const msg: GlobalCommunityMessageRecord = {
+    id: cleanClientId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || `GM-${Date.now()}`,
+    clientMsgId: cleanClientId.slice(0, 64),
+    authorUid: cleanAuthor.slice(0, 128),
+    authorProfileId: permanentProfileId,
+    authorName: String(authorName || "Orio Member").slice(0, 100),
+    authorUsername: String(authorUsername || "@member").slice(0, 60),
+    authorAvatar: String(authorAvatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150").slice(0, 500),
+    authorCountry: String(authorCountry || "Global").slice(0, 80),
+    text: cleanText,
+    ...(cleanImage ? { imageUrl: cleanImage } : {}),
+    ...(cleanVideo ? { videoUrl: cleanVideo } : {}),
+    language: String(language || "en").slice(0, 16),
+    likesCount: 0,
+    likedBy: [],
+    reactions: {},
+    replyCount: 0,
+    deleted: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  globalMessagesStore.unshift(msg);
+  if (globalMessagesStore.length > 2500) {
+    globalMessagesStore.length = 2500;
+  }
+  processedClientMsgIds.set(`feed:${cleanAuthor}:${cleanClientId}`, msg.id);
+  schedulePersist();
+  io.emit("global-feed-message", msg);
+  res.json({ success: true, message: msg });
+});
+
+app.post("/api/community/feed/:messageId/react", (req, res) => {
+  const messageId = String(req.params.messageId || "");
+  const { userId, userName, userProfileId, emoji, targetType } = req.body || {};
+  const cleanUser = String(userId || "").trim();
+  if (!cleanUser || cleanUser === "guest-user") {
+    return res.status(401).json({ error: "Sign in required to react." });
+  }
+  if (!checkRateLimit(`react:${cleanUser}`, 60, 60_000)) {
+    return res.status(429).json({ error: "Reaction rate limit reached." });
+  }
+
+  let target:
+    | GlobalCommunityMessageRecord
+    | CommunityMessageReplyRecord
+    | GlobalGroupMessageRecord
+    | undefined;
+  if (targetType === "reply") {
+    target = messageRepliesStore.find((r) => r.id === messageId && !r.deleted);
+  } else if (targetType === "group_message") {
+    target = groupMessagesStore.find((m) => m.id === messageId && !m.deleted);
+  } else {
+    target = globalMessagesStore.find((m) => m.id === messageId && !m.deleted);
+  }
+
+  if (!target) return res.status(404).json({ error: "Message not found." });
+
+  const cleanEmoji = String(emoji || "❤️").slice(0, 8);
+  if (cleanEmoji === "LIKE") {
+    const idx = target.likedBy.indexOf(cleanUser);
+    if (idx >= 0) target.likedBy.splice(idx, 1);
+    else target.likedBy.push(cleanUser);
+    target.likesCount = target.likedBy.length;
+  } else {
+    if (!target.reactions[cleanEmoji]) target.reactions[cleanEmoji] = [];
+    const list = target.reactions[cleanEmoji];
+    const idx = list.indexOf(cleanUser);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(cleanUser);
+    if (list.length === 0) delete target.reactions[cleanEmoji];
+    const uniqueReactors = new Set<string>(target.likedBy);
+    Object.values(target.reactions).forEach((arr) => arr.forEach((u) => uniqueReactors.add(u)));
+    target.likesCount = uniqueReactors.size;
+  }
+  target.updatedAt = new Date().toISOString();
+
+  if (target.authorUid !== cleanUser) {
+    createCommunityNotification({
+      recipientUid: target.authorUid,
+      actorUid: cleanUser,
+      actorName: String(userName || "Community Friend").slice(0, 100),
+      actorProfileId: userProfileId ? String(userProfileId) : undefined,
+      type: cleanEmoji === "LIKE" ? "like" : "reaction",
+      title: `${userName || "Someone"} reacted ${cleanEmoji === "LIKE" ? "❤️" : cleanEmoji} to your message`,
+      body: target.text.slice(0, 120) || "Image attachment",
+      targetId: target.id,
+      groupId: "groupId" in target ? target.groupId : undefined,
+    });
+  }
+
+  schedulePersist();
+  io.emit("community-reaction-updated", { messageId: target.id, targetType: targetType || "global", likesCount: target.likesCount, likedBy: target.likedBy, reactions: target.reactions });
+  res.json({ success: true, likesCount: target.likesCount, likedBy: target.likedBy, reactions: target.reactions });
+});
+
+app.delete("/api/community/feed/:messageId", (req, res) => {
+  const messageId = String(req.params.messageId || "");
+  const target = globalMessagesStore.find((m) => m.id === messageId);
+  if (!target) return res.status(404).json({ error: "Message not found" });
+  return res.status(403).json({
+    success: false,
+    protected: true,
+    error: "Messages are permanently saved and cannot be deleted.",
+  });
+});
+
+app.get("/api/community/replies/:parentMessageId", (req, res) => {
+  const parentId = String(req.params.parentMessageId || "");
+  const viewerId = String(req.query.viewerId || "").trim();
+  const replies = messageRepliesStore
+    .filter(
+      (r) =>
+        !r.deleted &&
+        r.parentMessageId === parentId &&
+        (!viewerId || (!isMutuallyBlocked(viewerId, r.authorUid) && !isMutedByViewer(viewerId, r.authorUid)))
+    )
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  res.json({ replies });
+});
+
+app.post("/api/community/replies", (req, res) => {
+  const {
+    clientMsgId,
+    parentType,
+    parentMessageId,
+    groupId,
+    authorUid,
+    authorProfileId,
+    authorName,
+    authorUsername,
+    authorAvatar,
+    authorCountry,
+    text,
+    imageUrl,
+    language,
+  } = req.body || {};
+
+  const cleanAuthor = String(authorUid || "").trim();
+  const cleanParentId = String(parentMessageId || "").trim();
+  const cleanType = parentType === "group" ? "group" : "global";
+  const cleanClientId = String(clientMsgId || `crep-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+  const cleanText = String(text || "").trim();
+
+  if (!cleanAuthor || cleanAuthor === "guest-user") {
+    return res.status(401).json({ error: "Sign in required to reply." });
+  }
+  if (!cleanParentId || (!cleanText && !imageUrl)) {
+    return res.status(400).json({ error: "Parent message and reply text are required." });
+  }
+
+  const parentMsg =
+    cleanType === "group"
+      ? groupMessagesStore.find((m) => m.id === cleanParentId && !m.deleted)
+      : globalMessagesStore.find((m) => m.id === cleanParentId && !m.deleted);
+  if (!parentMsg) {
+    return res.status(404).json({ error: "Original message no longer exists." });
+  }
+
+  if (isMutuallyBlocked(cleanAuthor, parentMsg.authorUid)) {
+    return res.status(403).json({ error: "Cannot reply to this user due to block settings." });
+  }
+
+  if (cleanType === "group") {
+    const resolvedGroupId = String(groupId || ("groupId" in parentMsg ? parentMsg.groupId : "")).trim();
+    const member = groupMembersStore.find((m) => m.groupId === resolvedGroupId && m.uid === cleanAuthor);
+    if (!member) return res.status(403).json({ error: "Only group members can reply inside this group." });
+    if (member.muted) return res.status(403).json({ error: "You are muted in this group." });
+  }
+
+  const existingReplyId = processedClientMsgIds.get(`reply:${cleanAuthor}:${cleanClientId}`);
+  if (existingReplyId) {
+    const existingReply = messageRepliesStore.find((r) => r.id === existingReplyId);
+    if (existingReply) {
+      duplicateBlockedCount += 1;
+      return res.json({ success: true, deduplicated: true, reply: existingReply, parentReplyCount: parentMsg.replyCount });
+    }
+  }
+
+  if (!checkRateLimit(`reply:${cleanAuthor}`, 30, 60_000)) {
+    return res.status(429).json({ error: "Reply rate limit exceeded. Please wait briefly." });
+  }
+
+  const mod = moderateText(cleanText);
+  if (!mod.ok) return res.status(400).json({ error: mod.reason });
+
+  const nowIso = new Date().toISOString();
+  const reply: CommunityMessageReplyRecord = {
+    id: cleanClientId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || `REP-${Date.now()}`,
+    clientMsgId: cleanClientId.slice(0, 64),
+    parentType: cleanType,
+    parentMessageId: cleanParentId,
+    ...(groupId ? { groupId: String(groupId).slice(0, 64) } : {}),
+    replyPreview: `${parentMsg.authorName}: ${parentMsg.text.slice(0, 90)}`,
+    authorUid: cleanAuthor.slice(0, 128),
+    authorProfileId:
+      authorProfileId && /^ORI-[0-9]{6,12}$/.test(String(authorProfileId))
+        ? String(authorProfileId)
+        : allocateUniqueProfileId(cleanAuthor),
+    authorName: String(authorName || "Orio Member").slice(0, 100),
+    authorUsername: String(authorUsername || "@member").slice(0, 60),
+    authorAvatar: String(authorAvatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150").slice(0, 500),
+    authorCountry: String(authorCountry || "Global").slice(0, 80),
+    text: cleanText,
+    ...(imageUrl ? { imageUrl: String(imageUrl).slice(0, 500) } : {}),
+    language: String(language || "en").slice(0, 16),
+    likesCount: 0,
+    likedBy: [],
+    reactions: {},
+    deleted: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  messageRepliesStore.push(reply);
+  parentMsg.replyCount += 1;
+  parentMsg.updatedAt = nowIso;
+  processedClientMsgIds.set(`reply:${cleanAuthor}:${cleanClientId}`, reply.id);
+
+  createCommunityNotification({
+    recipientUid: parentMsg.authorUid,
+    actorUid: cleanAuthor,
+    actorName: reply.authorName,
+    actorProfileId: reply.authorProfileId,
+    actorAvatar: reply.authorAvatar,
+    type: "reply",
+    title: `${reply.authorName} replied to your message`,
+    body: cleanText.slice(0, 140) || "Sent an image reply",
+    targetId: parentMsg.id,
+    groupId: reply.groupId,
+  });
+
+  schedulePersist();
+  io.emit("community-reply-added", { reply, parentReplyCount: parentMsg.replyCount });
+  res.json({ success: true, reply, parentReplyCount: parentMsg.replyCount });
+});
+
+app.get("/api/community/groups", (req, res) => {
+  const viewerId = String(req.query.viewerId || "").trim();
+  const q = String(req.query.q || "").trim().toLowerCase();
+  const country = String(req.query.country || "all").trim().toLowerCase();
+  const viewerAliases = viewerId ? getUserAliases(viewerId) : new Set<string>();
+
+  const visible = globalGroupsStore
+    .filter((g) => {
+      const memberRec = groupMembersStore.find((m) => m.groupId === g.id && (m.uid === viewerId || viewerAliases.has(m.uid)));
+      // Private groups are hidden from non-members
+      if (g.visibility === "private" && !memberRec) return false;
+      if (country && country !== "all" && g.country.toLowerCase() !== country) return false;
+      if (q) {
+        const hay = `${g.name} ${g.description} ${g.country} ${g.language}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .map((g) => {
+      const memberRec = groupMembersStore.find((m) => m.groupId === g.id && (m.uid === viewerId || viewerAliases.has(m.uid)));
+      const { inviteCode: _hiddenInvite, ...safeGroup } = g;
+      return {
+        ...safeGroup,
+        inviteCode: memberRec?.role === "admin" ? g.inviteCode : undefined,
+        isMember: Boolean(memberRec),
+        myRole: memberRec?.role || null,
+        myMuted: memberRec?.muted || false,
+        unreadCount: memberRec?.unreadCount || 0,
+      };
+    });
+
+  res.json({ groups: visible });
+});
+
+app.post("/api/community/groups", (req, res) => {
+  const { name, description, avatar, country, language, visibility, createdByUid, createdByProfileId, creatorName, creatorAvatar } = req.body || {};
+  const cleanUid = String(createdByUid || "").trim();
+  const cleanName = String(name || "").trim();
+  if (!cleanUid || cleanUid === "guest-user") {
+    return res.status(401).json({ error: "Please sign in to create a group." });
+  }
+  if (!cleanName || cleanName.length > 100) {
+    return res.status(400).json({ error: "Group name (1-100 characters) is required." });
+  }
+  if (!checkRateLimit(`create-group:${cleanUid}`, 8, 300_000)) {
+    return res.status(429).json({ error: "You have created several groups recently. Please wait." });
+  }
+
+  const mod = moderateText(`${cleanName} ${description || ""}`);
+  if (!mod.ok) return res.status(400).json({ error: mod.reason });
+
+  const nowIso = new Date().toISOString();
+  const groupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const profileId =
+    createdByProfileId && /^ORI-[0-9]{6,12}$/.test(String(createdByProfileId))
+      ? String(createdByProfileId)
+      : allocateUniqueProfileId(cleanUid);
+
+  const newGroup: GlobalCommunityGroupRecord = {
+    id: groupId,
+    name: cleanName,
+    description: String(description || "International OrioLiveCall community group").slice(0, 500),
+    avatar: String(avatar || "https://images.unsplash.com/photo-1529156069898-49953e39b3ac?w=200").slice(0, 500),
+    country: String(country || "International").slice(0, 80),
+    language: String(language || "Multi").slice(0, 24),
+    visibility: visibility === "private" ? "private" : "public",
+    createdByUid: cleanUid,
+    createdByProfileId: profileId,
+    memberCount: 1,
+    inviteCode: visibility === "private" ? `ORIO-${Math.random().toString(36).slice(2, 7).toUpperCase()}` : undefined,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const adminMember: GlobalGroupMemberRecord = {
+    id: `${groupId}_${cleanUid}`,
+    groupId,
+    uid: cleanUid,
+    profileId,
+    name: String(creatorName || "Group Admin").slice(0, 100),
+    avatar: String(creatorAvatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150").slice(0, 500),
+    country: newGroup.country,
+    role: "admin",
+    muted: false,
+    unreadCount: 0,
+    joinedAt: nowIso,
+  };
+
+  globalGroupsStore.unshift(newGroup);
+  groupMembersStore.push(adminMember);
+  schedulePersist();
+  if (newGroup.visibility === "public") {
+    io.emit("community-group-created", newGroup);
+  }
+  res.json({ success: true, group: { ...newGroup, isMember: true, myRole: "admin", unreadCount: 0 } });
+});
+
+app.post("/api/community/groups/:groupId/join", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const { uid, profileId, name, avatar, country, inviteCode } = req.body || {};
+  const cleanUid = String(uid || "").trim();
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!cleanUid || cleanUid === "guest-user") return res.status(401).json({ error: "Sign in required to join groups." });
+
+  const existing = groupMembersStore.find((m) => m.groupId === groupId && m.uid === cleanUid);
+  if (existing) {
+    return res.json({ success: true, member: existing, group });
+  }
+
+  if (group.visibility === "private" && (!inviteCode || inviteCode !== group.inviteCode)) {
+    return res.status(403).json({ error: "Private group requires an admin invite or valid invite code." });
+  }
+
+  const resolvedProfileId =
+    profileId && /^ORI-[0-9]{6,12}$/.test(String(profileId)) ? String(profileId) : allocateUniqueProfileId(cleanUid);
+
+  const member: GlobalGroupMemberRecord = {
+    id: `${groupId}_${cleanUid}`,
+    groupId,
+    uid: cleanUid,
+    profileId: resolvedProfileId,
+    name: String(name || "Member").slice(0, 100),
+    avatar: String(avatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150").slice(0, 500),
+    country: String(country || "Global").slice(0, 80),
+    role: "member",
+    muted: false,
+    unreadCount: 0,
+    joinedAt: new Date().toISOString(),
+  };
+
+  groupMembersStore.push(member);
+  group.memberCount = groupMembersStore.filter((m) => m.groupId === groupId).length;
+  group.updatedAt = new Date().toISOString();
+  schedulePersist();
+  io.to(`group:${groupId}`).emit("group-membership-updated", { groupId, memberCount: group.memberCount });
+  res.json({ success: true, member, group });
+});
+
+app.post("/api/community/groups/:groupId/leave", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const cleanUid = String(req.body?.uid || "").trim();
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+
+  const idx = groupMembersStore.findIndex((m) => m.groupId === groupId && m.uid === cleanUid);
+  if (idx >= 0) {
+    groupMembersStore.splice(idx, 1);
+    group.memberCount = groupMembersStore.filter((m) => m.groupId === groupId).length;
+    group.updatedAt = new Date().toISOString();
+    schedulePersist();
+  }
+  res.json({ success: true, memberCount: group.memberCount });
+});
+
+app.get("/api/community/groups/:groupId/members", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const viewerId = String(req.query.viewerId || "").trim();
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  const viewerAliases = viewerId ? getUserAliases(viewerId) : new Set<string>();
+  const isMember = groupMembersStore.some((m) => m.groupId === groupId && (m.uid === viewerId || viewerAliases.has(m.uid)));
+  if (group.visibility === "private" && !isMember) {
+    return res.status(403).json({ error: "Access denied to private group member list." });
+  }
+  const members = groupMembersStore.filter((m) => m.groupId === groupId);
+  res.json({ members });
+});
+
+app.post("/api/community/groups/:groupId/members/manage", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const { actorUid, targetIdentifier, action } = req.body || {};
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+
+  // Server-authoritative role check — never trust client flags
+  const actorMember = groupMembersStore.find((m) => m.groupId === groupId && m.uid === String(actorUid || ""));
+  if (!actorMember || actorMember.role !== "admin") {
+    return res.status(403).json({ error: "Only verified group administrators can manage members." });
+  }
+
+  const cleanTarget = String(targetIdentifier || "").trim();
+  if (action === "invite") {
+    const prof = profileDirectoryStore.find(
+      (p) => p.id === cleanTarget || p.profileId === cleanTarget || p.accountKey === cleanTarget || p.username === cleanTarget
+    );
+    const targetUid = prof?.id || cleanTarget;
+    if (!targetUid) return res.status(400).json({ error: "Target user or ORI-ID is required." });
+    if (isMutuallyBlocked(actorMember.uid, targetUid)) {
+      return res.status(403).json({ error: "Cannot invite a blocked user." });
+    }
+    const existing = groupMembersStore.find((m) => m.groupId === groupId && m.uid === targetUid);
+    if (!existing) {
+      groupMembersStore.push({
+        id: `${groupId}_${targetUid}`,
+        groupId,
+        uid: targetUid,
+        profileId: prof?.profileId || allocateUniqueProfileId(targetUid),
+        name: prof?.name || targetUid,
+        avatar: prof?.avatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+        country: prof?.country || "Global",
+        role: "member",
+        muted: false,
+        unreadCount: 1,
+        joinedAt: new Date().toISOString(),
+      });
+      group.memberCount = groupMembersStore.filter((m) => m.groupId === groupId).length;
+      createCommunityNotification({
+        recipientUid: targetUid,
+        actorUid: actorMember.uid,
+        actorName: actorMember.name,
+        actorProfileId: actorMember.profileId,
+        type: "group_invite",
+        title: `Added to group: ${group.name}`,
+        body: `${actorMember.name} added you to ${group.name} (${group.visibility}).`,
+        groupId,
+      });
+    }
+    schedulePersist();
+    return res.json({ success: true, members: groupMembersStore.filter((m) => m.groupId === groupId) });
+  }
+
+  const targetIdx = groupMembersStore.findIndex(
+    (m) => m.groupId === groupId && (m.uid === cleanTarget || m.profileId === cleanTarget)
+  );
+  if (targetIdx < 0) return res.status(404).json({ error: "Member not found in group." });
+  const targetMember = groupMembersStore[targetIdx];
+
+  if (action === "mute") targetMember.muted = true;
+  else if (action === "unmute") targetMember.muted = false;
+  else if (action === "promote") targetMember.role = "moderator";
+  else if (action === "demote") targetMember.role = "member";
+  else if (action === "remove") {
+    if (targetMember.uid === group.createdByUid) {
+      return res.status(400).json({ error: "Group creator cannot be removed." });
+    }
+    groupMembersStore.splice(targetIdx, 1);
+    group.memberCount = groupMembersStore.filter((m) => m.groupId === groupId).length;
+  } else {
+    return res.status(400).json({ error: "Unsupported management action." });
+  }
+
+  schedulePersist();
+  io.to(`group:${groupId}`).emit("group-membership-updated", { groupId, memberCount: group.memberCount });
+  res.json({ success: true, members: groupMembersStore.filter((m) => m.groupId === groupId) });
+});
+
+app.get("/api/community/groups/:groupId/messages", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const viewerId = String(req.query.viewerId || "").trim();
+  const cursor = String(req.query.cursor || "").trim();
+  const limitNum = Math.min(50, Math.max(1, Number(req.query.limit) || 25));
+
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+
+  const viewerAliases = viewerId ? getUserAliases(viewerId) : new Set<string>();
+  const viewerMember = groupMembersStore.find((m) => m.groupId === groupId && (m.uid === viewerId || viewerAliases.has(m.uid)));
+  if (group.visibility === "private" && !viewerMember) {
+    return res.status(403).json({ error: "Private group messages are restricted to authorized members." });
+  }
+
+  if (viewerMember && viewerMember.unreadCount > 0) {
+    viewerMember.unreadCount = 0;
+    schedulePersist();
+  }
+
+  const filtered = groupMessagesStore
+    .filter(
+      (m) =>
+        m.groupId === groupId &&
+        !m.deleted &&
+        (!viewerId || (!isMutuallyBlocked(viewerId, m.authorUid) && !isMutedByViewer(viewerId, m.authorUid)))
+    )
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  let startIndex = 0;
+  if (cursor) {
+    const idx = filtered.findIndex((m) => m.id === cursor);
+    if (idx >= 0) startIndex = idx + 1;
+  }
+  const pageItems = filtered.slice(startIndex, startIndex + limitNum);
+  const nextCursor = startIndex + limitNum < filtered.length ? pageItems[pageItems.length - 1]?.id || null : null;
+
+  const repliesByParent: Record<string, CommunityMessageReplyRecord[]> = {};
+  for (const msg of pageItems) {
+    repliesByParent[msg.id] = messageRepliesStore
+      .filter((r) => !r.deleted && r.parentType === "group" && r.parentMessageId === msg.id)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  }
+
+  res.json({
+    items: pageItems,
+    repliesByParent,
+    nextCursor,
+    hasMore: Boolean(nextCursor),
+  });
+});
+
+app.post("/api/community/groups/:groupId/messages", (req, res) => {
+  const groupId = String(req.params.groupId || "");
+  const {
+    clientMsgId,
+    authorUid,
+    authorProfileId,
+    authorName,
+    authorUsername,
+    authorAvatar,
+    authorCountry,
+    text,
+    imageUrl,
+    language,
+    replyToMessageId,
+    replyPreview,
+  } = req.body || {};
+
+  const cleanAuthor = String(authorUid || "").trim();
+  const cleanText = String(text || "").trim();
+  const cleanClientId = String(clientMsgId || `gmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`).trim();
+
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!cleanAuthor || cleanAuthor === "guest-user") return res.status(401).json({ error: "Sign in required." });
+
+  const member = groupMembersStore.find((m) => m.groupId === groupId && m.uid === cleanAuthor);
+  if (!member) return res.status(403).json({ error: "Join this group before posting messages." });
+  if (member.muted) return res.status(403).json({ error: "You have been muted by a group administrator." });
+  if (!cleanText && !imageUrl) return res.status(400).json({ error: "Message text or image required." });
+
+  const existingId = processedClientMsgIds.get(`gmsg:${groupId}:${cleanAuthor}:${cleanClientId}`);
+  if (existingId) {
+    const existing = groupMessagesStore.find((m) => m.id === existingId);
+    if (existing) {
+      duplicateBlockedCount += 1;
+      return res.json({ success: true, deduplicated: true, message: existing });
+    }
+  }
+
+  if (!checkRateLimit(`group-msg:${groupId}:${cleanAuthor}`, 25, 60_000)) {
+    return res.status(429).json({ error: "Group message rate limit exceeded." });
+  }
+
+  const mod = moderateText(cleanText);
+  if (!mod.ok) return res.status(400).json({ error: mod.reason });
+
+  const nowIso = new Date().toISOString();
+  const msg: GlobalGroupMessageRecord = {
+    id: cleanClientId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || `GMSG-${Date.now()}`,
+    clientMsgId: cleanClientId.slice(0, 64),
+    groupId,
+    authorUid: cleanAuthor,
+    authorProfileId:
+      authorProfileId && /^ORI-[0-9]{6,12}$/.test(String(authorProfileId))
+        ? String(authorProfileId)
+        : member.profileId,
+    authorName: String(authorName || member.name).slice(0, 100),
+    authorUsername: String(authorUsername || "@member").slice(0, 60),
+    authorAvatar: String(authorAvatar || member.avatar).slice(0, 500),
+    authorCountry: String(authorCountry || member.country || "Global").slice(0, 80),
+    text: cleanText,
+    ...(imageUrl ? { imageUrl: String(imageUrl).slice(0, 500) } : {}),
+    language: String(language || "en").slice(0, 16),
+    ...(replyToMessageId ? { replyToMessageId: String(replyToMessageId).slice(0, 64) } : {}),
+    ...(replyPreview ? { replyPreview: String(replyPreview).slice(0, 240) } : {}),
+    likesCount: 0,
+    likedBy: [],
+    reactions: {},
+    replyCount: 0,
+    deleted: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  groupMessagesStore.unshift(msg);
+  processedClientMsgIds.set(`gmsg:${groupId}:${cleanAuthor}:${cleanClientId}`, msg.id);
+
+  // Increment unread count & notify other group members
+  for (const m of groupMembersStore) {
+    if (m.groupId === groupId && m.uid !== cleanAuthor) {
+      m.unreadCount = (m.unreadCount || 0) + 1;
+      createCommunityNotification({
+        recipientUid: m.uid,
+        actorUid: cleanAuthor,
+        actorName: msg.authorName,
+        actorProfileId: msg.authorProfileId,
+        actorAvatar: msg.authorAvatar,
+        type: "group_message",
+        title: `${group.name}: ${msg.authorName}`,
+        body: cleanText.slice(0, 120) || "Shared an image",
+        targetId: msg.id,
+        groupId,
+      });
+    }
+  }
+
+  schedulePersist();
+  io.to(`group:${groupId}`).emit("group-message-received", msg);
+  res.json({ success: true, message: msg });
+});
+
+app.get("/api/community/notifications/:userId", (req, res) => {
+  const userId = String(req.params.userId || "").trim();
+  const aliases = getUserAliases(userId);
+  const list = communityNotificationsStore.filter((n) => n.recipientUid === userId || aliases.has(n.recipientUid));
+  const unreadCount = list.filter((n) => !n.read).length;
+  res.json({ notifications: list.slice(0, 60), unreadCount });
+});
+
+app.post("/api/community/notifications/read", (req, res) => {
+  const { userId, notificationId } = req.body || {};
+  const aliases = getUserAliases(String(userId || ""));
+  for (const n of communityNotificationsStore) {
+    if ((n.recipientUid === userId || aliases.has(n.recipientUid)) && (!notificationId || n.id === notificationId)) {
+      n.read = true;
+    }
+  }
+  schedulePersist();
+  res.json({ success: true });
+});
+
+app.post("/api/community/mute", (req, res) => {
+  const { userId, targetId, mute } = req.body || {};
+  const cleanUser = String(userId || "").trim();
+  const cleanTarget = String(targetId || "").trim();
+  if (!cleanUser || !cleanTarget) return res.status(400).json({ error: "userId and targetId required" });
+  const list = mutedUsersMap.get(cleanUser) || [];
+  if (mute) {
+    if (!list.includes(cleanTarget)) list.push(cleanTarget);
+  } else {
+    const idx = list.indexOf(cleanTarget);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  mutedUsersMap.set(cleanUser, list);
+  schedulePersist();
+  res.json({ success: true, mutedUsers: list });
+});
+
+app.post("/api/community/translate", async (req, res) => {
+  const { text, targetLanguage } = req.body || {};
+  const cleanText = String(text || "").trim().slice(0, 1500);
+  const targetLang = String(targetLanguage || "en").trim();
+  if (!cleanText) return res.status(400).json({ error: "Text is required" });
+
+  const langNames: Record<string, string> = {
+    en: "English",
+    bn: "Bengali",
+    es: "Spanish",
+    fr: "French",
+    ja: "Japanese",
+    hi: "Hindi",
+    ar: "Arabic",
+  };
+  const targetLabel = langNames[targetLang] || targetLang;
+
+  try {
+    if (process.env.GEMINI_API_KEY) {
+      const resp = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: `Translate the following community chat message into natural ${targetLabel}. Return ONLY the translated text with no quotes or explanation:\n\n${cleanText}`,
+      });
+      const translated = (resp.text || "").trim();
+      if (translated) {
+        return res.json({ translatedText: translated, targetLanguage: targetLang, provider: "gemini" });
+      }
+    }
+  } catch (err) {
+    console.warn("Community translation API fallback:", err);
+  }
+
+  // Deterministic graceful fallback when GEMINI_API_KEY is absent or offline
+  const prefix =
+    targetLang === "bn"
+      ? "[বাংলা অনুবাদ] "
+      : `[${targetLabel}] `;
+  res.json({
+    translatedText: `${prefix}${cleanText}`,
+    targetLanguage: targetLang,
+    provider: "local_fallback",
+  });
+});
+
+app.post("/api/moderation/resolve-community", (req, res) => {
+  const { reportId, action, adminEmail } = req.body || {};
+  if (adminEmail && adminEmail !== "princemahid901@gmail.com") {
+    return res.status(403).json({ error: "Unauthorized moderation action" });
+  }
+  const rep = reportsStore.find((r) => r.id === reportId);
+  if (!rep) return res.status(404).json({ error: "Report not found" });
+  rep.status = action === "remove" ? "removed" : "approved_safe";
+  if (action === "remove") {
+    const gm = globalMessagesStore.find((m) => m.id === rep.targetId);
+    if (gm) gm.deleted = true;
+    const grpMsg = groupMessagesStore.find((m) => m.id === rep.targetId);
+    if (grpMsg) grpMsg.deleted = true;
+    const reply = messageRepliesStore.find((r) => r.id === rep.targetId);
+    if (reply) reply.deleted = true;
+  }
+  schedulePersist();
+  res.json({ success: true, report: rep });
+});
+
+app.get("/api/community/metrics", (_req, res) => {
+  const avgLatency =
+    apiLatencySamples.length > 0
+      ? Math.round(apiLatencySamples.reduce((a, b) => a + b, 0) / apiLatencySamples.length)
+      : 0;
+  res.json({
+    onlineUsersCount: onlineUsers.size,
+    activeSocketConnections,
+    peakConcurrentUsers,
+    memoryRssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
+    totalPublicProfiles: profileDirectoryStore.length,
+    totalGlobalMessages: globalMessagesStore.filter((m) => !m.deleted).length,
+    totalReplies: messageRepliesStore.filter((r) => !r.deleted).length,
+    totalGroups: globalGroupsStore.length,
+    totalGroupMessages: groupMessagesStore.filter((m) => !m.deleted).length,
+    totalNotifications: communityNotificationsStore.length,
+    rateLimitedCount,
+    duplicateBlockedCount,
+    avgApiLatencyMs: avgLatency,
+    errorCount: serverErrorCount,
+    uptimeSec: Math.round((Date.now() - serverStartedAt) / 1000),
+  });
+});
+
 // Fallback for any unhandled /api/* requests so they never return HTML
 app.use("/api/*", (_req, res) => {
   res.status(404).json({ error: "API endpoint not found" });
+});
+
+// Global Express JSON error handler (catches multer file limits, malformed JSON, or unexpected route throws)
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  serverErrorCount += 1;
+  console.error("Express error middleware caught:", err);
+  if (res.headersSent) return;
+  const status = typeof err?.status === "number" ? err.status : err?.code === "LIMIT_FILE_SIZE" ? 413 : 500;
+  res.status(status).json({
+    error: err?.message || "Unexpected server error occurred. Please try again.",
+  });
 });
 
 // Matching queue, mutual-consent pending sessions & Gemini Live AI Call state on server
@@ -3624,6 +5151,31 @@ const socketSessionMap = new Map<string, string>(); // socketId -> sessionId
 const pendingMatches = new Map<string, PendingMatchContext>(); // sessionId -> context
 const blockedUsers = new Map<string, Set<string>>();
 const aiLiveSessions = new Map<string, any>();
+const recentlySkippedPairs = new Map<string, Map<string, number>>();
+const SKIP_MEMORY_MS = 60_000;
+
+function recordSkippedPair(userA?: string, userB?: string) {
+  const a = String(userA || "").trim();
+  const b = String(userB || "").trim();
+  if (!a || !b || a === b) return;
+  const expiresAt = Date.now() + SKIP_MEMORY_MS;
+  if (!recentlySkippedPairs.has(a)) recentlySkippedPairs.set(a, new Map());
+  if (!recentlySkippedPairs.has(b)) recentlySkippedPairs.set(b, new Map());
+  recentlySkippedPairs.get(a)!.set(b, expiresAt);
+  recentlySkippedPairs.get(b)!.set(a, expiresAt);
+}
+
+function wasRecentlySkipped(userA: string, userB: string): boolean {
+  const map = recentlySkippedPairs.get(userA);
+  if (!map) return false;
+  const expiresAt = map.get(userB);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    map.delete(userB);
+    return false;
+  }
+  return true;
+}
 
 function cleanupPendingMatch(sessionId: string, reason: string, notifyDecliner?: string) {
   const ctx = pendingMatches.get(sessionId);
@@ -3635,6 +5187,7 @@ function cleanupPendingMatch(sessionId: string, reason: string, notifyDecliner?:
   ctx.session.status = "ended";
   ctx.session.endedAt = new Date().toISOString();
   ctx.session.endedReason = reason;
+  recordSkippedPair(ctx.dataA.userId, ctx.dataB.userId);
   schedulePersist();
 
   io.to(ctx.socketA).emit("match-declined", { sessionId, reason, byPartner: notifyDecliner !== ctx.socketA });
@@ -3654,6 +5207,7 @@ function terminateActiveCallForSocket(socketId: string, reason: string) {
       sess.status = "ended";
       sess.endedAt = new Date().toISOString();
       sess.endedReason = reason;
+      recordSkippedPair(sess.userAId, sess.userBId);
       schedulePersist();
     }
     socketSessionMap.delete(socketId);
@@ -3668,7 +5222,35 @@ function terminateActiveCallForSocket(socketId: string, reason: string) {
   }
 }
 
+let presenceBroadcastTimer: NodeJS.Timeout | null = null;
+let lastPresenceBroadcastAt = 0;
+
+function schedulePresenceBroadcast() {
+  const emitNow = () => {
+    lastPresenceBroadcastAt = Date.now();
+    const visibleOnlineIds = Array.from(onlineUsers.keys()).filter(
+      (id) => findPrivacyForAliases(id).showOnlineStatus === true
+    );
+    io.emit("presence-update", { onlineUserIds: visibleOnlineIds });
+  };
+  const elapsed = Date.now() - lastPresenceBroadcastAt;
+  if (elapsed >= 250 && !presenceBroadcastTimer) {
+    emitNow();
+    return;
+  }
+  if (!presenceBroadcastTimer) {
+    presenceBroadcastTimer = setTimeout(() => {
+      presenceBroadcastTimer = null;
+      emitNow();
+    }, Math.max(50, 250 - elapsed));
+  }
+}
+
 io.on("connection", (socket) => {
+  activeSocketConnections += 1;
+  if (activeSocketConnections > peakConcurrentUsers) {
+    peakConcurrentUsers = activeSocketConnections;
+  }
   let joinedUserId: string | null = null;
   const joinedStreams = new Set<string>();
 
@@ -3680,10 +5262,20 @@ io.on("connection", (socket) => {
       onlineUsers.set(joinedUserId, new Set());
     }
     onlineUsers.get(joinedUserId)!.add(socket.id);
-    const visibleOnlineIds = Array.from(onlineUsers.keys()).filter(
-      (id) => findPrivacyForAliases(id).showOnlineStatus === true
-    );
-    io.emit("presence-update", { onlineUserIds: visibleOnlineIds });
+    if (onlineUsers.size > peakConcurrentUsers) {
+      peakConcurrentUsers = onlineUsers.size;
+    }
+    schedulePresenceBroadcast();
+  });
+
+  socket.on("join-community-group", ({ groupId }) => {
+    if (!groupId) return;
+    socket.join(`group:${String(groupId)}`);
+  });
+
+  socket.on("leave-community-group", ({ groupId }) => {
+    if (!groupId) return;
+    socket.leave(`group:${String(groupId)}`);
   });
 
   // Multiplayer Live Lounge (5+ people video call & room chat)
@@ -3775,34 +5367,54 @@ io.on("connection", (socket) => {
   });
 
   // --- REAL-TIME GEMINI LIVE AI GLOBAL TALKING SESSION ---
-  socket.on("ai-live-start", async ({ partnerCountry, language, voiceName }) => {
+  socket.on("ai-live-start", async ({ partnerCountry, language, preferredLanguage, voiceName }) => {
     try {
+      if (!process.env.GEMINI_API_KEY) {
+        socket.emit("ai-live-error", { message: "Live AI voice key is not configured on the server." });
+        return;
+      }
+
       const existing = aiLiveSessions.get(socket.id);
       if (existing) {
         try { existing.close(); } catch {}
         aiLiveSessions.delete(socket.id);
       }
 
-      const langDesc = language === "bn"
-        ? "Speak naturally in Bengali and English as needed."
-        : "Speak naturally in English, and greet warmly.";
+      const safeCountry = String(partnerCountry || "Global").trim().slice(0, 80);
+      const countryFlag = getCountryFlag(safeCountry);
+      const uiLang: "en" | "bn" = language === "bn" ? "bn" : "en";
+      const countryLangInfo = getCountryLanguageInfo(safeCountry, uiLang);
+      const selectedLangOverride = typeof preferredLanguage === "string" && preferredLanguage.trim() && preferredLanguage !== "auto"
+        ? preferredLanguage.trim().slice(0, 40)
+        : null;
+      const requestedVoice = ALLOWED_AI_VOICES.has(String(voiceName)) ? String(voiceName) : "Zephyr";
 
-      const session = await ai.live.connect({
-        model: "gemini-3.8-live",
+      const langDesc = selectedLangOverride
+        ? `Always speak fluently and naturally in ${selectedLangOverride}, unless the caller asks you to switch languages.`
+        : safeCountry && !["global", "worldwide", "all", "international"].includes(safeCountry.toLowerCase())
+          ? `Automatically detect whatever language the caller speaks and answer fluently in that EXACT same language — you support ALL country languages worldwide (Bengali, English, Hindi, Arabic, Spanish, French, Urdu, Japanese, Korean, Mandarin Chinese, Russian, German, Portuguese, Turkish, Indonesian, Malay, Thai, Vietnamese, Italian, Dutch, Polish, Nepali, Swahili, Persian, Greek, etc.). Greet them warmly in ${countryLangInfo.languageName} (the language of ${safeCountry}) and switch effortlessly whenever they speak another language.`
+          : `Automatically detect whatever language the caller speaks and answer fluently in that EXACT same language — you support ALL country languages worldwide (Bengali, English, Hindi, Arabic, Spanish, French, Urdu, Japanese, Korean, Mandarin Chinese, Russian, German, Portuguese, Turkish, Indonesian, Malay, Thai, Vietnamese, Italian, Dutch, Polish, Nepali, Swahili, Persian, Greek, etc.).`;
+
+      const session = await liveAi.live.connect({
+        model: "gemini-4-live",
         config: {
           responseModalities: [Modality.AUDIO],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voiceName || "Zephyr" },
+              prebuiltVoiceConfig: { voiceName: requestedVoice },
             },
           },
-          systemInstruction: `You are a warm, engaging, real-time live video call partner from ${partnerCountry || "around the world"} on OrioLiveCall. ${langDesc} Keep spoken turns natural, friendly, and concise like a genuine voice/video call.`,
+          systemInstruction: `You are a warm, engaging, real-time live video call partner from ${countryFlag} ${safeCountry} on OrioLiveCall. ${langDesc} Keep spoken turns natural, friendly, respectful, and concise like a genuine voice/video call.`,
         },
         callbacks: {
           onopen: () => {
-            socket.emit("ai-live-ready", { partnerCountry: partnerCountry || "Global" });
+            socket.emit("ai-live-ready", {
+              partnerCountry: safeCountry,
+              countryFlag,
+              languageName: selectedLangOverride || countryLangInfo.languageName,
+            });
           },
           onmessage: (message: LiveServerMessage) => {
             const content = message.serverContent;
@@ -3884,7 +5496,7 @@ io.on("connection", (socket) => {
     const { userId, profileId, name, gender, country, targetGender, targetCountry, mediaReady } = userData || {};
     const cleanUserId = String(userId || "").trim();
 
-    if (!checkRateLimit(`queue:${cleanUserId || socket.id}`, 18, 60_000)) {
+    if (!checkRateLimit(`queue:${cleanUserId || socket.id}`, 60, 60_000)) {
       socket.emit("match-error", {
         code: "RATE_LIMITED",
         error: "Matching requests are temporarily rate-limited. Please wait a few seconds.",
@@ -3917,6 +5529,7 @@ io.on("connection", (socket) => {
     const reqCountry = String(country || "All");
 
     let matchIndex = -1;
+    let fallbackIndex = -1;
     for (let i = 0; i < waitingQueue.length; i++) {
       const candidate = waitingQueue[i];
       if (candidate.socketId === socket.id || candidate.userId === cleanUserId) continue;
@@ -3941,9 +5554,16 @@ io.on("connection", (socket) => {
       const countryMatchCandidate = candidate.targetCountry === "all" || reqCountry.toLowerCase() === candidate.targetCountry.toLowerCase();
 
       if (genderMatchSocket && genderMatchCandidate && countryMatchSocket && countryMatchCandidate) {
-        matchIndex = i;
-        break;
+        if (!wasRecentlySkipped(cleanUserId, candidate.userId)) {
+          matchIndex = i;
+          break;
+        } else if (fallbackIndex === -1) {
+          fallbackIndex = i;
+        }
       }
+    }
+    if (matchIndex === -1 && fallbackIndex !== -1) {
+      matchIndex = fallbackIndex;
     }
 
     const currentWaiting: WaitingUser = {
@@ -4103,9 +5723,11 @@ io.on("connection", (socket) => {
     io.to(target).emit("webrtc-ice-candidate", { sender: socket.id, candidate });
   });
 
-  socket.on("skip-partner", () => {
+  socket.on("skip-partner", (payload?: { userId?: string; partnerUserId?: string }) => {
+    if (payload?.userId && payload?.partnerUserId) {
+      recordSkippedPair(payload.userId, payload.partnerUserId);
+    }
     terminateActiveCallForSocket(socket.id, "skipped");
-    socket.emit("partner-disconnected", { reason: "skipped" });
   });
 
   socket.on("end-call", () => {
@@ -4141,14 +5763,12 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
+    activeSocketConnections = Math.max(0, activeSocketConnections - 1);
     if (joinedUserId && onlineUsers.has(joinedUserId)) {
       const set = onlineUsers.get(joinedUserId)!;
       set.delete(socket.id);
       if (set.size === 0) onlineUsers.delete(joinedUserId);
-      const visibleOnlineIds = Array.from(onlineUsers.keys()).filter(
-        (id) => findPrivacyForAliases(id).showOnlineStatus === true
-      );
-      io.emit("presence-update", { onlineUserIds: visibleOnlineIds });
+      schedulePresenceBroadcast();
     }
     for (const sId of joinedStreams) {
       liveStreamViewers.get(sId)?.delete(socket.id);
@@ -4169,12 +5789,6 @@ io.on("connection", (socket) => {
 
 async function startServer() {
   app.use(express.static(path.resolve(process.cwd(), "public")));
-  app.get(["/security-privacy.html", "/privacy.html"], (_req, res) => {
-    res.sendFile(path.resolve(process.cwd(), "public", "security-privacy.html"));
-  });
-  app.get(["/privacy-policy", "/privacy-policy.html", "/privacy-google.html", "/privacy-policy-google.html"], (_req, res) => {
-    res.sendFile(path.resolve(process.cwd(), "public", "privacy-policy.html"));
-  });
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -4195,4 +5809,17 @@ async function startServer() {
   });
 }
 
-startServer();
+process.on("unhandledRejection", (reason) => {
+  serverErrorCount += 1;
+  console.error("Unhandled promise rejection guarded:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  serverErrorCount += 1;
+  console.error("Uncaught exception guarded:", err);
+});
+
+startServer().catch((err) => {
+  serverErrorCount += 1;
+  console.error("Failed to start OrioLiveCall server:", err);
+});

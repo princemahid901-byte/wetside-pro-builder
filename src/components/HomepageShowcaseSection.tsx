@@ -7,8 +7,6 @@ import {
   Volume2,
   VolumeX,
   Radio,
-  ChevronLeft,
-  ChevronRight,
   ShieldCheck,
   Search,
   Users,
@@ -23,7 +21,7 @@ import {
   Mic,
   Camera
 } from 'lucide-react';
-import { Language, PromotionsConfig, PromotionTargetTab } from '../types/orio';
+import { Language, PromotionsConfig } from '../types/orio';
 import { ReferenceLoginScreen, ReferenceLoginStartPayload } from './ReferenceLoginScreen';
 import type { FirebaseUser } from '../firebase';
 
@@ -105,10 +103,6 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
   const [previewPlaying, setPreviewPlaying] = useState<boolean>(promotions.preview.autoplay);
   const [previewMuted, setPreviewMuted] = useState<boolean>(true);
   const [previewImgError, setPreviewImgError] = useState<boolean>(false);
-  const [bannerImgError, setBannerImgError] = useState<boolean>(false);
-  const [carouselImgErrors, setCarouselImgErrors] = useState<Record<string, boolean>>({});
-  const [carouselIndex, setCarouselIndex] = useState<number>(0);
-  const [carouselPaused, setCarouselPaused] = useState<boolean>(false);
   const [previewChatInput, setPreviewChatInput] = useState<string>('');
   const [previewMessages, setPreviewMessages] = useState<Array<{ id: string; sender: string; text: string; time: string; mine?: boolean }>>([
     { id: 'pm-1', sender: 'Sophia (Tokyo)', text: 'Hey! Join live HD call or say hi here.', time: 'Now' },
@@ -133,35 +127,9 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
     setPreviewChatInput('');
   };
 
-  const activeSlides = (promotions.carousel || []).filter((s) => s.active);
-  const currentSlide = activeSlides.length > 0 ? activeSlides[carouselIndex % activeSlides.length] : null;
-
   useEffect(() => {
     setPreviewImgError(false);
   }, [promotions.preview.mediaUrl, promotions.preview.posterUrl]);
-
-  useEffect(() => {
-    setBannerImgError(false);
-  }, [promotions.banner.imageUrl]);
-
-  useEffect(() => {
-    setCarouselIndex(0);
-  }, [activeSlides.length]);
-
-  // Auto-rotate carousel every 5 seconds unless paused or reduced-motion preferred
-  useEffect(() => {
-    if (activeSlides.length <= 1 || carouselPaused) return;
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) return;
-
-    const timer = setInterval(() => {
-      setCarouselIndex((prev) => (prev + 1) % activeSlides.length);
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [activeSlides.length, carouselPaused]);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -197,14 +165,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
     setPreviewMuted(nextMuted);
   };
 
-  const bannerAccentClasses = {
-    purple: 'from-purple-950/80 via-slate-900 to-indigo-950/70 border-purple-500/40',
-    emerald: 'from-emerald-950/75 via-slate-900 to-teal-950/60 border-emerald-500/40',
-    amber: 'from-amber-950/60 via-slate-900 to-orange-950/60 border-amber-500/40',
-    rose: 'from-rose-950/70 via-slate-900 to-purple-950/60 border-rose-500/40',
-  }[promotions.banner.accentTheme || 'purple'];
-
-  const handleTargetJump = (tab: PromotionTargetTab) => {
+  const handleTargetJump = (tab: string) => {
     if (tab === 'subscriptions' || tab === 'payment-methods' || tab === 'gifts') {
       onNavigateTab('chat');
       return;
@@ -243,7 +204,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                 alt="OrioLiveCall Logo"
                 loading="eager"
                 decoding="async"
-                className="w-full h-full object-cover translate-x-[70%] scale-[2.65]"
+                className="w-[58px] h-[51px] -mt-[3px] mb-[1px] -ml-[9px] mr-0 pt-[1px] pr-[1px] pb-0 pl-[3px] max-w-none object-cover translate-x-[70%] scale-[2.65] [border-style:groove] [border-width:-7px] [border-radius:-9px]"
               />
             </div>
             <div>
@@ -632,15 +593,6 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <a
-                href="/privacy-policy.html"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-4 py-2 rounded-xl bg-white text-slate-900 hover:bg-slate-100 text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <span>Standalone Privacy Policy</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
               <button
                 type="button"
                 onClick={() => onNavigateTab('privacy-policy')}
@@ -791,13 +743,13 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               })}
             </div>
             <div className="text-[11px] text-slate-400">
-              Preview, privacy &amp; promotions remain visible while exploring
+              Platform preview &amp; privacy controls remain visible while exploring
             </div>
           </div>
 
           {homeSection === 'overview' && (
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              <div className="md:col-span-5 p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
+              <div className="md:col-span-12 p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
                 <div className="text-xs font-bold text-purple-400 uppercase tracking-wider">01 · Real-Time Video Engine</div>
                 <h2 className="text-xl font-bold text-white">Adaptive WebRTC Calls with Live Stability Signal</h2>
                 <p className="text-xs text-slate-400 leading-relaxed">
@@ -809,36 +761,6 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                   className="text-xs font-bold text-purple-300 hover:text-white inline-flex items-center gap-1 pt-1"
                 >
                   <span>Open Call Stage</span>
-                  <ArrowUpRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="md:col-span-4 p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
-                <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider">02 · 5+ Multiplayer Video</div>
-                <h2 className="text-lg font-bold text-white">Free Group Video Lounge</h2>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Host or join multi-participant live video rooms with smooth grid/spotlight layouts, mic &amp; camera controls, and live room chat.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('multiplayer')}
-                  className="text-xs font-bold text-emerald-300 hover:text-white inline-flex items-center gap-1 pt-1"
-                >
-                  <span>Enter 5+ Lounge</span>
-                  <ArrowUpRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="md:col-span-3 p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
-                <div className="text-xs font-bold text-blue-400 uppercase tracking-wider">03 · Instant IDs</div>
-                <h2 className="text-lg font-bold text-white">ORI-XXXXXX Identity</h2>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Unique shareable Profile IDs let global friends look you up safely without sharing private details.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('profile')}
-                  className="text-xs font-bold text-blue-300 hover:text-white inline-flex items-center gap-1 pt-1"
-                >
-                  <span>View My Profile ID</span>
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -933,214 +855,6 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
             </div>
           )}
         </section>
-
-        {/* SEPARATE ADVERTISEMENT BANNER AREA */}
-        {promotions.banner.enabled && (
-          <section
-            aria-label="Featured Advertisement Banner"
-            className={`rounded-3xl bg-gradient-to-r ${bannerAccentClasses} border p-5 sm:p-6 shadow-xl`}
-          >
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
-              <div className="md:col-span-8 space-y-2">
-                <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-purple-300">
-                  <span>{promotions.banner.sponsorLabel}</span>
-                  <span className="text-slate-500">·</span>
-                  <span className="text-slate-400">Advertisement</span>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
-                  {promotions.banner.title}
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-2xl">
-                  {promotions.banner.subtitle}
-                </p>
-                <div className="pt-2 flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleTargetJump(promotions.banner.ctaTab)}
-                    className="px-5 py-2.5 rounded-xl bg-white text-slate-950 font-bold text-xs hover:bg-purple-100 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <span>{promotions.banner.ctaLabel}</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  </button>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={() => onNavigateTab('admin')}
-                      className="px-3.5 py-2 rounded-xl bg-slate-950/70 border border-slate-700 text-xs font-semibold text-slate-200 hover:border-purple-400 whitespace-nowrap"
-                    >
-                      Manage Banner in Admin
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="md:col-span-4">
-                <div className="aspect-video w-full rounded-2xl overflow-hidden border border-white/10 bg-slate-950 relative">
-                  {!bannerImgError && promotions.banner.imageUrl ? (
-                    <img
-                      src={promotions.banner.imageUrl}
-                      alt={promotions.banner.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      onError={() => setBannerImgError(true)}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-purple-900/80 via-slate-900 to-blue-900/70 flex items-center justify-center p-4">
-                      <img
-                        src={LOGO_ASSET}
-                        alt="OrioLiveCall Partner Banner"
-                        loading="lazy"
-                        decoding="async"
-                        className="w-14 h-14 rounded-xl object-cover border border-purple-400/50"
-                      />
-                    </div>
-                  )}
-                  <div className="pointer-events-none absolute bottom-2 right-2 flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-950/80 border border-white/10">
-                    <img
-                      src={LOGO_ASSET}
-                      alt="OrioLiveCall"
-                      loading="lazy"
-                      decoding="async"
-                      className="w-3.5 h-3.5 rounded-sm object-cover"
-                    />
-                    <span className="text-[10px] font-bold text-slate-200">OrioLiveCall</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* AUTOMATIC ROTATING ADVERTISEMENT CAROUSEL */}
-        {currentSlide && (
-          <section
-            aria-label="Automatic Rotating Advertisement Carousel"
-            onMouseEnter={() => setCarouselPaused(true)}
-            onMouseLeave={() => setCarouselPaused(false)}
-            className="rounded-3xl bg-slate-900/95 border border-slate-800 p-5 sm:p-6 shadow-xl space-y-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
-              <div className="flex items-center gap-2.5">
-                <img
-                  src={LOGO_ASSET}
-                  alt="OrioLiveCall Logo"
-                  loading="lazy"
-                  decoding="async"
-                  className="w-6 h-6 rounded-lg object-cover border border-purple-500/40"
-                />
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                  Sponsored &amp; Platform Promotions Carousel
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setCarouselPaused((p) => !p)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300 flex items-center gap-1"
-                  aria-label={carouselPaused ? 'Resume auto-rotation' : 'Pause auto-rotation'}
-                >
-                  {carouselPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-                  <span>{carouselPaused ? 'Paused' : 'Auto'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCarouselIndex((prev) => (prev - 1 + activeSlides.length) % activeSlides.length)
-                  }
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-                  aria-label="Previous promotion slide"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCarouselIndex((prev) => (prev + 1) % activeSlides.length)}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-                  aria-label="Next promotion slide"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
-              <div className="md:col-span-5">
-                <div className="aspect-video w-full rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 relative">
-                  {!carouselImgErrors[currentSlide.id] && currentSlide.imageUrl ? (
-                    <img
-                      src={currentSlide.imageUrl}
-                      alt={currentSlide.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setCarouselImgErrors((prev) => ({ ...prev, [currentSlide.id]: true }))
-                      }
-                      className="w-full h-full object-cover transition-opacity duration-500"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-tr from-slate-950 via-purple-950/60 to-blue-950/60 flex items-center justify-center">
-                      <img
-                        src={LOGO_ASSET}
-                        alt="OrioLiveCall"
-                        loading="lazy"
-                        decoding="async"
-                        className="w-12 h-12 rounded-xl object-cover border border-purple-500/40"
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="md:col-span-7 space-y-3">
-                <div className="text-xs font-semibold text-purple-300 flex items-center gap-2">
-                  <span>{currentSlide.sponsor}</span>
-                  <span className="text-slate-600">·</span>
-                  <span className="text-slate-400">{currentSlide.category}</span>
-                </div>
-                <h3 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-                  {currentSlide.title}
-                </h3>
-                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                  {currentSlide.subtitle}
-                </p>
-
-                <div className="pt-2 flex flex-wrap items-center justify-between gap-4">
-                  <button
-                    type="button"
-                    onClick={() => handleTargetJump(currentSlide.ctaTab)}
-                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-blue-600 text-white text-xs font-bold hover:opacity-95 transition-opacity inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <span>{currentSlide.ctaLabel}</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  </button>
-
-                  <div className="flex items-center gap-2" role="tablist" aria-label="Carousel slide indicators">
-                    {activeSlides.map((slide, idx) => {
-                      const isActive = idx === carouselIndex % activeSlides.length;
-                      return (
-                        <button
-                          key={slide.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={isActive}
-                          aria-label={`View slide ${idx + 1}: ${slide.title}`}
-                          onClick={() => setCarouselIndex(idx)}
-                          className={`h-2 rounded-full transition-all ${
-                            isActive ? 'w-7 bg-purple-400' : 'w-2 bg-slate-700 hover:bg-slate-500'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
       </div>
     </div>
   );

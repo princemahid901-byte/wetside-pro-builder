@@ -29,6 +29,8 @@ import {
   syncFriendRequestToFirestore,
 } from '../firebase';
 
+import { GlobalFriendsCommunityHub } from './GlobalFriendsCommunityHub';
+
 interface GlobalFriendsViewProps {
   lang: Language;
   currentUserId: string;
@@ -39,9 +41,11 @@ interface GlobalFriendsViewProps {
   privacy: UserPrivacySettings;
   firebaseUser: FirebaseUser | null;
   socket: any;
+  initialSection?: 'feed' | 'groups' | 'notifications' | 'directory';
+  onNavigateAppTab?: (tab: string) => void;
   onStartPrivateMessage: (peerIdentifier: string) => void;
   onStartDirectCall?: (peerId: string, peerName?: string, callType?: 'video' | 'audio', peerProfileId?: string, peerAvatar?: string) => void;
-  onOpenReport: (targetType: 'user', targetId: string) => void;
+  onOpenReport: (targetType: 'user' | 'global_message' | 'reply' | 'group' | 'group_message', targetId: string) => void;
   onRefreshPrivacyAndMessages: () => void;
   showToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -58,6 +62,8 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
   privacy,
   firebaseUser,
   socket,
+  initialSection = 'feed',
+  onNavigateAppTab,
   onStartPrivateMessage,
   onStartDirectCall,
   onOpenReport,
@@ -424,17 +430,13 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
 
           <button
             type="button"
-            disabled={!p.canMessage}
+            disabled={p.isBlocked}
             onClick={() => onStartPrivateMessage(p.id)}
-            title={
-              p.canMessage
-                ? 'Open Private Message'
-                : `Messaging restricted (${p.messagingPrivacy})`
-            }
+            title={p.isBlocked ? 'Unblock user to send a message' : `Message ${p.name}`}
             className="py-2 px-3 rounded-xl bg-slate-950 border border-slate-700 hover:border-purple-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white flex items-center gap-1.5"
           >
             <MessageSquare className="w-3.5 h-3.5 text-purple-400" />
-            <span>{p.canMessage ? 'Message' : 'DM Locked'}</span>
+            <span>{p.isBlocked ? 'Blocked' : 'Message'}</span>
           </button>
 
           {onStartDirectCall && (
@@ -462,21 +464,21 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
     );
   };
 
-  return (
-    <div className="max-w-7xl mx-auto p-6 sm:p-8 space-y-6 w-full flex-1">
+  const directoryContent = (
+    <div className="space-y-5 p-4 rounded-2xl bg-slate-900 border border-slate-800 shadow-sm text-white">
       {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-white flex items-center gap-3">
-            <Users className="w-7 h-7 text-purple-400" />
+          <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
+            <Users className="w-5 h-5 text-indigo-400" />
             <span>
               {lang === 'bn'
                 ? 'গ্লোবাল ফ্রেন্ডস ও ডিসকভারি'
-                : 'Global Friends & Public Directory'}
+                : 'Global Friends Directory & Requests'}
             </span>
-          </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Discover public profiles by @username, unique Profile ID (e.g. ORI-100001), country, or voluntarily selected profile preferences. Online indicators strictly obey user privacy settings.
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Find friends by @username, permanent User ID (ORI-XXXXXX), or country.
           </p>
         </div>
 
@@ -737,5 +739,27 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
         </div>
       )}
     </div>
+  );
+
+  return (
+    <GlobalFriendsCommunityHub
+      lang={lang}
+      currentUserId={currentUserId}
+      currentUserName={currentUserName}
+      currentUserProfileId={currentUserProfileId}
+      currentUserAvatar={currentUserAvatar}
+      currentUserCountry={currentUserCountry}
+      privacy={privacy}
+      firebaseUser={firebaseUser}
+      socket={socket}
+      initialSection={initialSection}
+      onNavigateAppTab={(tab) => (onNavigateAppTab ? onNavigateAppTab(tab) : undefined)}
+      onStartPrivateMessage={onStartPrivateMessage}
+      onStartDirectCall={onStartDirectCall}
+      onOpenReport={onOpenReport}
+      onRefreshPrivacyAndMessages={onRefreshPrivacyAndMessages}
+      showToast={showToast}
+      directorySectionSlot={directoryContent}
+    />
   );
 };

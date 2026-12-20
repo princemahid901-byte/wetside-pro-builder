@@ -115,7 +115,7 @@ export interface LiveStreamItem {
 export interface ModerationReportItem {
   id: string;
   reporterId: string;
-  targetType: 'video' | 'short' | 'livestream' | 'user' | 'message';
+  targetType: 'video' | 'short' | 'livestream' | 'user' | 'message' | 'global_message' | 'reply' | 'group' | 'group_message';
   targetId: string;
   reason: string;
   status: 'pending' | 'approved_safe' | 'removed';
@@ -342,3 +342,148 @@ export interface CallRatingSummary {
   averageCallQuality: number;
   ratings: CallRatingRecord[];
 }
+
+export type MessageDeliveryState = 'sending' | 'sent' | 'failed';
+
+export interface GlobalCommunityMessage {
+  id: string;
+  clientMsgId: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  videoUrl?: string;
+  language: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  replyCount: number;
+  deleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  deliveryState?: MessageDeliveryState;
+  errorReason?: string;
+}
+
+export interface CommunityMessageReply {
+  id: string;
+  clientMsgId: string;
+  parentType: 'global' | 'group';
+  parentMessageId: string;
+  groupId?: string;
+  replyPreview?: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  language: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  deleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  deliveryState?: MessageDeliveryState;
+  errorReason?: string;
+}
+
+export interface GlobalCommunityGroup {
+  id: string;
+  name: string;
+  description: string;
+  avatar: string;
+  country: string;
+  language: string;
+  visibility: 'public' | 'private';
+  createdByUid: string;
+  createdByProfileId: string;
+  memberCount: number;
+  unreadCount?: number;
+  isMember?: boolean;
+  myRole?: 'admin' | 'moderator' | 'member' | null;
+  myMuted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GlobalGroupMember {
+  id: string;
+  groupId: string;
+  uid: string;
+  profileId: string;
+  name: string;
+  avatar: string;
+  country: string;
+  role: 'admin' | 'moderator' | 'member';
+  muted: boolean;
+  joinedAt: string;
+}
+
+export interface GlobalGroupMessage {
+  id: string;
+  clientMsgId: string;
+  groupId: string;
+  authorUid: string;
+  authorProfileId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar: string;
+  authorCountry: string;
+  text: string;
+  imageUrl?: string;
+  language: string;
+  replyToMessageId?: string;
+  replyPreview?: string;
+  likesCount: number;
+  likedBy: string[];
+  reactions: Record<string, string[]>;
+  replyCount: number;
+  deleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  deliveryState?: MessageDeliveryState;
+  errorReason?: string;
+}
+
+export interface CommunityNotificationItem {
+  id: string;
+  recipientUid: string;
+  actorUid: string;
+  actorName: string;
+  actorProfileId?: string;
+  actorAvatar?: string;
+  type: 'reply' | 'reaction' | 'like' | 'group_message' | 'group_invite' | 'friend_request' | 'system';
+  title: string;
+  body: string;
+  targetId?: string;
+  groupId?: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface CommunityMetricsSnapshot {
+  onlineUsersCount: number;
+  activeSocketConnections?: number;
+  peakConcurrentUsers?: number;
+  memoryRssMb?: number;
+  totalPublicProfiles: number;
+  totalGlobalMessages: number;
+  totalReplies: number;
+  totalGroups: number;
+  totalGroupMessages: number;
+  totalNotifications: number;
+  rateLimitedCount: number;
+  duplicateBlockedCount: number;
+  avgApiLatencyMs: number;
+  errorCount: number;
+  uptimeSec: number;
+}
+

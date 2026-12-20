@@ -110,17 +110,6 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
     },
   }[lang];
 
-  const handleCopyEmbedCode = async () => {
-    const embedCode = `<!-- OrioLiveCall Verified Security & Privacy Widget -->\n<iframe\n  src="${window.location.origin}/security-privacy.html?widget=true"\n  width="100%"\n  height="420"\n  style="border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 20px; background: #05060f;"\n  title="OrioLiveCall Security & Privacy Widget"\n  allow="camera; microphone">\n</iframe>`;
-    try {
-      await navigator.clipboard.writeText(embedCode);
-      setCopiedEmbed(true);
-      showToast('Security widget embed code copied!', 'success');
-      setTimeout(() => setCopiedEmbed(false), 2200);
-    } catch {
-      showToast('Could not copy embed code automatically.', 'error');
-    }
-  };
 
   const handleRunDiagnostics = () => {
     setDiagnosticsRunning(true);
@@ -164,22 +153,6 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
             <ExternalLink className="w-4 h-4 text-emerald-300" />
             <span>Google &amp; Free Account Privacy</span>
           </a>
-          <a
-            href="/security-privacy.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-4 py-2.5 rounded-xl bg-purple-600/30 border border-purple-500/50 text-purple-200 text-xs font-bold hover:bg-purple-600/50 transition-all flex items-center gap-1.5 shadow-lg"
-          >
-            <ExternalLink className="w-4 h-4 text-purple-300" />
-            <span>{t.openHtmlPage}</span>
-          </a>
-          <button
-            onClick={handleCopyEmbedCode}
-            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-blue-600 text-white text-xs font-bold hover:opacity-95 shadow-lg shadow-purple-600/25 transition-all flex items-center gap-1.5"
-          >
-            {copiedEmbed ? <Check className="w-4 h-4 text-emerald-300" /> : <Copy className="w-4 h-4" />}
-            <span>{copiedEmbed ? t.copied : t.copyEmbed}</span>
-          </button>
         </div>
       </div>
 
@@ -441,13 +414,6 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
               </h2>
               <p className="text-xs text-slate-400 mt-1">{t.widgetDesc}</p>
             </div>
-            <button
-              onClick={handleCopyEmbedCode}
-              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition-all flex items-center gap-1.5 shadow"
-            >
-              {copiedEmbed ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedEmbed ? t.copied : t.copyEmbed}</span>
-            </button>
           </div>
 
           {/* Embedded Widget Preview Frame */}

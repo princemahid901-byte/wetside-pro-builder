@@ -5,6 +5,14 @@ import {
   Maximize2, X, RefreshCw, Smile, Radio
 } from 'lucide-react';
 import { Socket } from 'socket.io-client';
+import {
+  playIncomingCallRingtone,
+  playOutgoingCallRingback,
+  playCallConnectedSound,
+  playCallEndedSound,
+  playMessageSentSound,
+  stopAllCallSounds,
+} from '../utils/soundEffects';
 
 export interface CallSessionInfo {
   partnerId: string;
@@ -121,15 +129,27 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
     }
   }, [localStream, callStatus, isCameraOff, facingMode]);
 
-  // Outgoing call auto-connect simulation or socket listener
+  // Call status audio feedback & outgoing call auto-connect
   useEffect(() => {
     if (callStatus === 'outgoing_ringing') {
+      playOutgoingCallRingback();
       const ringTimer = setTimeout(() => {
         setCallStatus('connected');
+        playCallConnectedSound();
         showToast(`Connected with ${session.partnerName}!`, 'success');
       }, 3500);
-      return () => clearTimeout(ringTimer);
+      return () => {
+        clearTimeout(ringTimer);
+        stopAllCallSounds();
+      };
     }
+    if (callStatus === 'incoming_ringing') {
+      playIncomingCallRingtone();
+      return () => {
+        stopAllCallSounds();
+      };
+    }
+    stopAllCallSounds();
   }, [callStatus, session.partnerName, showToast]);
 
   // Call duration counter
@@ -186,6 +206,7 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
       ...prev,
       { id: `msg-${Date.now()}`, sender: currentUserName, text: inCallInput.trim() },
     ]);
+    playMessageSentSound();
     setInCallInput('');
   };
 
@@ -240,7 +261,10 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
 
           <div className="pb-12 flex flex-col items-center gap-4">
             <button
-              onClick={onEndCall}
+              onClick={() => {
+                playCallEndedSound();
+                onEndCall();
+              }}
               className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-xl shadow-rose-600/40 transition-all hover:scale-105 active:scale-95"
               title="Cancel Call"
             >
@@ -277,7 +301,10 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
             {/* Decline */}
             <div className="flex flex-col items-center gap-2">
               <button
-                onClick={onEndCall}
+                onClick={() => {
+                  playCallEndedSound();
+                  onEndCall();
+                }}
                 className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-xl shadow-rose-600/40 transition-all hover:scale-105"
               >
                 <PhoneOff className="w-7 h-7" />
@@ -290,6 +317,7 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
               <button
                 onClick={() => {
                   setCallStatus('connected');
+                  playCallConnectedSound();
                   showToast('Call connected!', 'success');
                 }}
                 className="w-16 h-16 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center shadow-xl shadow-emerald-600/40 transition-all hover:scale-105"
@@ -497,7 +525,10 @@ export const InstagramVideoCallingModal: React.FC<Props> = ({
 
             {/* End Call Button */}
             <button
-              onClick={onEndCall}
+              onClick={() => {
+                playCallEndedSound();
+                onEndCall();
+              }}
               className="w-16 h-16 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-2xl shadow-rose-600/50 transition-all hover:scale-105 active:scale-95"
               title="End Call"
             >
