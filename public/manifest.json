@@ -1,0 +1,26 @@
+{
+  "id": "/",
+  "name": "OrioLiveCall",
+  "short_name": "OrioCall",
+  "description": "Global random one-to-one live video chat platform for verified adults.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "portrait-primary",
+  "theme_color": "#090b16",
+  "background_color": "#04050c",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

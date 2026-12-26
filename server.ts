@@ -7,7 +7,7 @@ import fs from "fs";
 import multer from "multer";
 import dotenv from "dotenv";
 import crypto from "crypto";
-import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
+import { GoogleGenAI, FunctionDeclaration, LiveServerMessage, Modality, Type } from "@google/genai";
 import { detectTextLanguageCode, getCountryFlag, getCountryLanguageInfo } from "./src/utils/countryFlags.ts";
 
 dotenv.config();
@@ -20,14 +20,26 @@ const io = new Server(httpServer, {
     methods: ["GET", "POST"],
   },
   maxHttpBufferSize: 1e6, // 1 MB socket payload cap prevents memory spikes
-  perMessageDeflate: {
-    threshold: 1024, // Compress WebSocket frames > 1KB to save bandwidth
-  },
-  pingInterval: 25000,
-  pingTimeout: 20000,
+  perMessageDeflate: false, // Avoid zlib CPU stalls on real-time voice audio & chat frames
+  httpCompression: false,
+  pingInterval: 10000,
+  pingTimeout: 10000,
+  connectTimeout: 10000,
 });
 
 app.use(express.json({ limit: "15mb" }));
+
+// Anti-embedding / clickjacking deterrence header for page responses
+// Blocks unauthorized third-party websites from framing OrioLiveCall while allowing same-origin & trusted preview hosts
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/") && !req.path.startsWith("/socket.io/")) {
+    res.setHeader(
+      "Content-Security-Policy",
+      "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.ai.studio https://*.googleusercontent.com https://*.usercontent.goog https://*.cloud.goog;"
+    );
+  }
+  next();
+});
 
 // Server telemetry & performance counters (no external secrets exposed)
 const serverStartedAt = Date.now();
@@ -118,21 +130,44 @@ const audioAi = new GoogleGenAI({
 const ALLOWED_AI_VOICES = new Set(["Zephyr", "Kore", "Puck", "Fenrir", "Charon"]);
 
 // --- AUTOMATED CONTENT SAFETY & MODERATION ---
-const BLOCKED_CONTENT_PATTERNS = [
-  /\b(porn|xxx|nude|nudity|explicit|sex|nsfw|escort|hentai|erotic)\b/i,
+// Severe harmful & illegal content is ALWAYS permanently blocked (cannot be disabled).
+const ALWAYS_BLOCKED_SAFETY_PATTERNS = [
   /\b(gore|snuff|self-harm|suicide|terror|underage)\b/i,
   /\b(scam|phishing|credit card dump|stolen)\b/i,
 ];
 
+// General adult/sensitive 18+ keywords (allowed when site owner enables allowSensitiveContent)
+const SENSITIVE_ADULT_PATTERNS = [
+  /\b(porn|xxx|nude|nudity|explicit|sex|nsfw|escort|hentai|erotic)\b/i,
+];
+
+const contentPolicyStore = {
+  autoApproveContent: true,
+  allowSensitiveContent: true,
+  requireAgeWarning: true,
+  updatedAt: new Date().toISOString(),
+};
+
 function moderateText(text: string): { ok: boolean; reason?: string } {
   const clean = (text || "").trim();
-  for (const pat of BLOCKED_CONTENT_PATTERNS) {
+  for (const pat of ALWAYS_BLOCKED_SAFETY_PATTERNS) {
     if (pat.test(clean)) {
       return {
         ok: false,
         reason:
-          "Blocked by automated safety moderation: OrioLiveCall strictly prohibits explicit/sexual, harmful, or illegal content.",
+          "Blocked by safety protection: harmful, violent, underage, or illegal/scam content is strictly prohibited.",
       };
+    }
+  }
+  if (!contentPolicyStore.allowSensitiveContent) {
+    for (const pat of SENSITIVE_ADULT_PATTERNS) {
+      if (pat.test(clean)) {
+        return {
+          ok: false,
+          reason:
+            "Blocked by sensitive content filter: enable 18+ Sensitive Content in Admin Settings to allow this.",
+        };
+      }
     }
   }
   return { ok: true };
@@ -167,6 +202,18 @@ interface Message {
   timestamp: string;
   read: boolean;
   isRequest?: boolean;
+  replyTo?: { id: string; senderName: string; text: string };
+  reactions?: Record<string, string[]>;
+  forwarded?: boolean;
+  textStyle?: "normal" | "bold" | "italic" | "mono";
+  deleted?: boolean;
+  callLog?: {
+    callId: string;
+    callType: "video" | "audio";
+    status: "answered" | "missed" | "declined" | "cancelled" | "offline" | "busy" | "ended";
+    durationSec?: number;
+    callerName?: string;
+  };
 }
 
 interface ShortVideo {
@@ -391,6 +438,8 @@ interface GlobalCommunityMessageRecord {
   reactions: Record<string, string[]>;
   replyCount: number;
   deleted: boolean;
+  forwarded?: boolean;
+  textStyle?: "normal" | "bold" | "italic" | "mono";
   createdAt: string;
   updatedAt: string;
 }
@@ -400,6 +449,8 @@ interface CommunityMessageReplyRecord {
   clientMsgId: string;
   parentType: "global" | "group";
   parentMessageId: string;
+  parentReplyId?: string;
+  replyToReplyAuthor?: string;
   groupId?: string;
   replyPreview?: string;
   authorUid: string;
@@ -735,7 +786,274 @@ const profileDirectoryStore: ProfileDirectoryRecord[] = [
 
 // Live presence, viewer rooms & Global Video Connect / Friends stores
 const onlineUsers = new Map<string, Set<string>>(); // userId -> socketIds
+const onlineUsersLower = new Map<string, Set<string>>(); // lowercased alias -> socketIds
 const liveStreamViewers = new Map<string, Set<string>>(); // streamId -> socketIds
+
+interface ActiveDirectCall {
+  callId: string;
+  callerId: string;
+  callerProfileId?: string;
+  callerName: string;
+  callerAvatar?: string;
+  callerSocketId: string;
+  calleeId: string;
+  calleeProfileId?: string;
+  calleeSocketId: string | null;
+  notifiedCalleeSockets: string[];
+  callType: "video" | "audio";
+  ringtoneUrl?: string;
+  ringtoneTitle?: string;
+  ringtoneArtist?: string;
+  ringtoneClipStart?: number;
+  ringtoneClipEnd?: number;
+  status: "ringing" | "accepted";
+  createdAt: string;
+  acceptedAt?: string;
+  callLogSaved?: boolean;
+  timeoutTimer?: ReturnType<typeof setTimeout>;
+}
+
+const activeDirectCalls = new Map<string, ActiveDirectCall>();
+const DIRECT_CALL_RING_TIMEOUT_MS = 45000;
+const GENERIC_PLACEHOLDER_IDS = new Set([
+  "guest-user",
+  "current-user",
+  "user@oriolivecall.com",
+  "anonymous",
+]);
+
+function registerSocketAlias(socketId: string, rawAlias: string, localSet: Set<string>) {
+  const alias = String(rawAlias || "").trim();
+  if (!alias) return;
+  const lower = alias.toLowerCase();
+  if (!onlineUsers.has(alias)) onlineUsers.set(alias, new Set());
+  onlineUsers.get(alias)!.add(socketId);
+  if (!onlineUsersLower.has(lower)) onlineUsersLower.set(lower, new Set());
+  onlineUsersLower.get(lower)!.add(socketId);
+  localSet.add(alias);
+  if (onlineUsers.size > peakConcurrentUsers) {
+    peakConcurrentUsers = onlineUsers.size;
+  }
+}
+
+function unregisterSocketAlias(socketId: string, alias: string) {
+  const set = onlineUsers.get(alias);
+  if (set) {
+    set.delete(socketId);
+    if (set.size === 0) onlineUsers.delete(alias);
+  }
+  const lower = alias.toLowerCase();
+  const lset = onlineUsersLower.get(lower);
+  if (lset) {
+    lset.delete(socketId);
+    if (lset.size === 0) onlineUsersLower.delete(lower);
+  }
+}
+
+function findLiveSocketsForTargets(
+  targets: Array<string | undefined>,
+  excludeSocketId: string
+): string[] {
+  const found = new Set<string>();
+  for (const raw of targets) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (GENERIC_PLACEHOLDER_IDS.has(lower)) continue;
+    const exactSet = onlineUsers.get(trimmed);
+    if (exactSet) {
+      for (const sid of exactSet) {
+        if (sid !== excludeSocketId && io.sockets.sockets.has(sid)) found.add(sid);
+      }
+    }
+    const lowerSet = onlineUsersLower.get(lower);
+    if (lowerSet) {
+      for (const sid of lowerSet) {
+        if (sid !== excludeSocketId && io.sockets.sockets.has(sid)) found.add(sid);
+      }
+    }
+  }
+  return Array.from(found);
+}
+
+function clearDirectCallTimer(call: ActiveDirectCall) {
+  if (call.timeoutTimer) {
+    clearTimeout(call.timeoutTimer);
+    call.timeoutTimer = undefined;
+  }
+}
+
+function isSocketInActiveDirectCall(socketId: string, exceptCallId?: string): boolean {
+  for (const call of activeDirectCalls.values()) {
+    if (exceptCallId && call.callId === exceptCallId) continue;
+    if (
+      call.status === "accepted" &&
+      (call.callerSocketId === socketId || call.calleeSocketId === socketId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatCallDuration(durationSec?: number): string {
+  const safe = Math.max(0, Math.floor(Number(durationSec || 0)));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function recordCallLogMessage(params: {
+  callId: string;
+  callerId: string;
+  callerProfileId?: string;
+  callerName?: string;
+  calleeId: string;
+  calleeProfileId?: string;
+  callType: "video" | "audio";
+  status: "answered" | "missed" | "declined" | "cancelled" | "offline" | "busy" | "ended";
+  durationSec?: number;
+  socketIds?: Array<string | null | undefined>;
+}) {
+  const senderId = String(params.callerId || params.callerProfileId || "").trim();
+  const recipientId = String(params.calleeId || params.calleeProfileId || "").trim();
+  const callId = String(params.callId || "").trim();
+  if (!callId || !senderId || !recipientId || senderId === recipientId) return;
+  if (GENERIC_PLACEHOLDER_IDS.has(senderId.toLowerCase()) || GENERIC_PLACEHOLDER_IDS.has(recipientId.toLowerCase())) {
+    return;
+  }
+  if (messagesStore.some((m) => m.callLog?.callId === callId)) {
+    return;
+  }
+
+  const label = params.callType === "audio" ? "Voice call" : "Video call";
+  const icon = params.callType === "audio" ? "📞" : "📹";
+  const durationSec =
+    typeof params.durationSec === "number" && params.durationSec > 0
+      ? Math.round(params.durationSec)
+      : undefined;
+
+  let text = `${icon} ${label}`;
+  switch (params.status) {
+    case "answered":
+      text = durationSec
+        ? `${icon} ${label} · ${formatCallDuration(durationSec)}`
+        : `${icon} ${label} · Ended`;
+      break;
+    case "missed":
+      text = `${icon} ${label} · Missed / মিসড কল`;
+      break;
+    case "declined":
+      text = `${icon} ${label} · Declined / কেটে দেওয়া হয়েছে`;
+      break;
+    case "cancelled":
+      text = `${icon} ${label} · Cancelled / বাতিল`;
+      break;
+    case "offline":
+      text = `${icon} ${label} · Missed / মিসড কল`;
+      break;
+    case "busy":
+      text = `${icon} ${label} · Busy / ব্যস্ত`;
+      break;
+    default:
+      text = `${icon} ${label} · Ended`;
+      break;
+  }
+
+  const callMsg: Message = {
+    id: `CALLMSG-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+    senderId,
+    recipientId,
+    text,
+    timestamp: new Date().toISOString(),
+    read: params.status === "answered" || params.status === "cancelled" || params.status === "offline",
+    isRequest: false,
+    reactions: {},
+    callLog: {
+      callId,
+      callType: params.callType,
+      status: params.status,
+      ...(durationSec ? { durationSec } : {}),
+      ...(params.callerName ? { callerName: params.callerName } : {}),
+    },
+  };
+
+  messagesStore.unshift(callMsg);
+  schedulePersist();
+
+  const targetSocketIds = new Set<string>();
+  for (const sid of findLiveSocketsForTargets(
+    [senderId, params.callerProfileId, recipientId, params.calleeProfileId],
+    ""
+  )) {
+    targetSocketIds.add(sid);
+  }
+  if (Array.isArray(params.socketIds)) {
+    for (const sid of params.socketIds) {
+      if (sid && io.sockets.sockets.has(sid)) {
+        targetSocketIds.add(sid);
+      }
+    }
+  }
+  for (const sid of targetSocketIds) {
+    io.to(sid).emit("new-message", callMsg);
+  }
+}
+
+function finalizeDirectCallRecord(
+  call: ActiveDirectCall,
+  status: "answered" | "missed" | "declined" | "cancelled" | "offline" | "busy" | "ended"
+) {
+  if (call.callLogSaved) return;
+  call.callLogSaved = true;
+  const durationSec =
+    call.status === "accepted" && call.acceptedAt
+      ? Math.max(1, Math.round((Date.now() - new Date(call.acceptedAt).getTime()) / 1000))
+      : undefined;
+  recordCallLogMessage({
+    callId: call.callId,
+    callerId: call.callerId,
+    callerProfileId: call.callerProfileId,
+    callerName: call.callerName,
+    calleeId: call.calleeId,
+    calleeProfileId: call.calleeProfileId,
+    callType: call.callType,
+    status: durationSec ? "answered" : status,
+    durationSec,
+    socketIds: [call.callerSocketId, call.calleeSocketId, ...call.notifiedCalleeSockets],
+  });
+}
+
+function endDirectCallsForSocket(socketId: string, reason: string) {
+  for (const [callId, call] of Array.from(activeDirectCalls.entries())) {
+    const isCaller = call.callerSocketId === socketId;
+    const isCallee = call.calleeSocketId === socketId;
+    const wasNotified = call.notifiedCalleeSockets.includes(socketId);
+    if (!isCaller && !isCallee && !wasNotified) continue;
+
+    if (isCaller) {
+      clearDirectCallTimer(call);
+      finalizeDirectCallRecord(call, call.status === "accepted" ? "answered" : "cancelled");
+      const peerTargets = call.calleeSocketId
+        ? [call.calleeSocketId]
+        : call.notifiedCalleeSockets;
+      for (const peerSid of peerTargets) {
+        io.to(peerSid).emit("direct-call-ended", { callId, reason });
+      }
+      activeDirectCalls.delete(callId);
+    } else if (isCallee) {
+      clearDirectCallTimer(call);
+      finalizeDirectCallRecord(call, call.status === "accepted" ? "answered" : "missed");
+      io.to(call.callerSocketId).emit("direct-call-ended", { callId, reason });
+      activeDirectCalls.delete(callId);
+    } else if (wasNotified && call.status === "ringing") {
+      call.notifiedCalleeSockets = call.notifiedCalleeSockets.filter((sid) => sid !== socketId);
+      // Keep ringing until the caller cancels, recipient reconnects, or the ring timeout completes as missed
+    }
+  }
+}
 const callRatingsStore: CallRatingRecord[] = [];
 const videoSessionsStore: VideoSessionRecord[] = [];
 const userPreferencesStore = new Map<string, UserPreferencesRecord>();
@@ -842,6 +1160,20 @@ try {
       // Keep advertisements & sponsored carousels removed even when restoring older snapshots
       promotionsStore.banner.enabled = false;
       promotionsStore.carousel = [];
+    }
+    if (raw.contentPolicy && typeof raw.contentPolicy === "object") {
+      if (typeof raw.contentPolicy.autoApproveContent === "boolean") {
+        contentPolicyStore.autoApproveContent = raw.contentPolicy.autoApproveContent;
+      }
+      if (typeof raw.contentPolicy.allowSensitiveContent === "boolean") {
+        contentPolicyStore.allowSensitiveContent = raw.contentPolicy.allowSensitiveContent;
+      }
+      if (typeof raw.contentPolicy.requireAgeWarning === "boolean") {
+        contentPolicyStore.requireAgeWarning = raw.contentPolicy.requireAgeWarning;
+      }
+      if (typeof raw.contentPolicy.updatedAt === "string") {
+        contentPolicyStore.updatedAt = raw.contentPolicy.updatedAt;
+      }
     }
     if (Array.isArray(raw.callRatings)) {
       callRatingsStore.push(...raw.callRatings);
@@ -1169,11 +1501,12 @@ function buildPersistSnapshot() {
     privacy: Array.from(userPrivacyStore.entries()),
     approvedRequesters: Array.from(approvedRequestersStore.entries()),
     reports: reportsStore,
-    messages: messagesStore.slice(0, 5000),
+    messages: messagesStore,
     paymentMethods: Array.from(paymentMethodsStore.entries()),
     profileDirectory: profileDirectoryStore,
     nextProfileSeq,
     promotions: promotionsStore,
+    contentPolicy: contentPolicyStore,
     callRatings: callRatingsStore.slice(0, 300),
     videoSessions: videoSessionsStore.slice(0, 300),
     userPreferences: Array.from(userPreferencesStore.entries()),
@@ -1182,11 +1515,11 @@ function buildPersistSnapshot() {
     friendships: friendshipsStore.slice(0, 500),
     blockedUsersRecords: blockedUsersStore.slice(0, 500),
     suspendedAccounts: Array.from(suspendedAccountsStore.entries()),
-    globalMessages: globalMessagesStore.slice(0, 5000),
-    messageReplies: messageRepliesStore.slice(0, 5000),
+    globalMessages: globalMessagesStore,
+    messageReplies: messageRepliesStore,
     globalGroups: globalGroupsStore.slice(0, 300),
     groupMembers: groupMembersStore.slice(0, 2000),
-    groupMessages: groupMessagesStore.slice(0, 5000),
+    groupMessages: groupMessagesStore,
     communityNotifications: communityNotificationsStore.slice(0, 1200),
     mutedUsers: Array.from(mutedUsersMap.entries()),
     processedClientMsgIds: Array.from(processedClientMsgIds.entries()).slice(-2000),
@@ -1787,133 +2120,1364 @@ app.post("/api/gemini/talk", async (req, res) => {
   }
 });
 
-// --- ORIO AI HELP CENTER ASSISTANT ---
+// --- ORIO AI HELP CENTER (OrioAIHelp) FAST-PATH CACHE & ASSISTANT ---
+type HelpCacheEntry = {
+  reply: string;
+  suggestedTab?: string;
+  suggestedLabel?: string;
+  suggestedSubMode?: string;
+  expiresAt: number;
+};
+
+const HELP_RESPONSE_CACHE = new Map<string, HelpCacheEntry>();
+const HELP_CACHE_TTL_MS = 5 * 60 * 1000;
+const HELP_CACHE_MAX_SIZE = 120;
+
+function getCachedHelpReply(cacheKey: string): HelpCacheEntry | null {
+  const entry = HELP_RESPONSE_CACHE.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    HELP_RESPONSE_CACHE.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedHelpReply(cacheKey: string, value: Omit<HelpCacheEntry, "expiresAt">) {
+  if (!value.reply.trim()) return;
+  if (HELP_RESPONSE_CACHE.size >= HELP_CACHE_MAX_SIZE) {
+    const oldestKey = HELP_RESPONSE_CACHE.keys().next().value;
+    if (oldestKey) HELP_RESPONSE_CACHE.delete(oldestKey);
+  }
+  HELP_RESPONSE_CACHE.set(cacheKey, {
+    ...value,
+    expiresAt: Date.now() + HELP_CACHE_TTL_MS,
+  });
+}
+
+function matchInstantHelpReply(question: string, lang: "en" | "bn", userContext: any) {
+  const q = question.trim().toLowerCase();
+  if (!q || q.length > 140) return null;
+  const pid = userContext?.profileId || "ORI-100004";
+
+  // Owner / creator identity (always instant & accurate)
+  if (
+    /\b(who\s+(is\s+)?(the\s+)?(owner|creator|founder|developer|admin|maker)|who\s+(owns|created|made|built|founded)|owner\s+name|creator\s+name|orio\s*owner)\b/i.test(q) ||
+    /(মালিক\s*কে|অনার\s*কে|ওনার\s*কে|কে\s*(তৈরি|বানিয়েছে|বানিয়েছে|করেছে)|প্রতিষ্ঠাতা\s*কে|क्रিয়েটর|मालिक\s*कौन|किसने\s*बनाया)/i.test(q)
+  ) {
+    return {
+      reply:
+        lang === "bn"
+          ? "আমি **OrioAIHelp**, OrioLiveCall-এর অফিশিয়াল অ্যাসিস্ট্যান্ট। OrioLiveCall-এর মালিক ও নির্মাতা হলেন **princemahid**।"
+          : "I am **OrioAIHelp**, the official assistant for OrioLiveCall. The owner and creator of OrioLiveCall is **princemahid**.",
+      suggestedTab: "home",
+      suggestedLabel: lang === "bn" ? "হোম পেজ" : "Home",
+    };
+  }
+
+  // Simple greetings (sub-5ms instant response)
+  if (/^(hi|hello|hey|yo|hii+|salam|assalamu\s*alaikum|good\s*(morning|afternoon|evening)|হাই|হ্যালো|হেলো|সালাম|আসসালামু\s*আলাইকুম|কেমন\s*আছো|কেমন\s*আছেন)[!?.।,\s]*$/i.test(q)) {
+    return {
+      reply:
+        lang === "bn"
+          ? "হ্যালো! আমি **OrioAIHelp** — এখনই সাহায্যের জন্য প্রস্তুত। ভিডিও/অডিও কল, মেসেজ, কল লগ, রিংটোন বা যেকোনো প্রশ্নে আমাকে জিজ্ঞাসা করুন!"
+          : "Hello! I am **OrioAIHelp** — ready to help instantly. Ask me anything about Video/Audio Calls, Messages, Call Logs, Ringtones, or OrioLiveCall features!",
+      suggestedTab: "home",
+      suggestedLabel: lang === "bn" ? "হোম পেজ" : "Home",
+    };
+  }
+
+  // Quick Profile ID lookup
+  if (/(my\s*id|profile\s*id|আমার\s*আইডি|প্রোফাইল\s*আইডি)/i.test(q) && q.length < 48) {
+    return {
+      reply:
+        lang === "bn"
+          ? `আপনার OrioLiveCall প্রোফাইল আইডি হলো **${pid}**। **My Profile** পেজ থেকে এক ক্লিকে কপি বা শেয়ার করতে পারবেন।`
+          : `Your OrioLiveCall Profile ID is **${pid}**. Open **My Profile** to copy or share your direct profile link in one tap.`,
+      suggestedTab: "profile",
+      suggestedLabel: lang === "bn" ? "আমার প্রোফাইল" : "My Profile",
+    };
+  }
+
+  // Direct short navigation queries
+  if (q.length <= 42) {
+    if (/(call\s*log|call\s*history|কল\s*লগ|কল\s*হিস্টোরি)/i.test(q)) {
+      return buildDeterministicHelpFallback(q, lang, userContext);
+    }
+    if (/(ringtone|রিংটোন)/i.test(q)) {
+      return buildDeterministicHelpFallback(q, lang, userContext);
+    }
+    if (/(guideline|গাইডলাইন)/i.test(q)) {
+      return buildDeterministicHelpFallback(q, lang, userContext);
+    }
+    if (/(privacy\s*policy|প্রাইভেসি\s*পলিসি)/i.test(q)) {
+      return buildDeterministicHelpFallback(q, lang, userContext);
+    }
+  }
+
+  return null;
+}
+
 function buildDeterministicHelpFallback(question: string, lang: "en" | "bn", userContext: any) {
   const q = question.toLowerCase();
   const pid = userContext?.profileId || "ORI-100004";
 
+  if (
+    /\b(who\s+(is\s+)?(the\s+)?(owner|creator|founder|developer|admin|maker)|who\s+(owns|created|made|built|founded)|owner\s+name|creator\s+name)\b/i.test(q) ||
+    /(মালিক\s*কে|অনার\s*কে|ওনার\s*কে|কে\s*(তৈরি|বানিয়েছে|বানিয়েছে|করেছে)|প্রতিষ্ঠাতা\s*কে|क्रিয়েটর|मालिक\s*कौन|किसने\s*बनाया)/i.test(q)
+  ) {
+    return {
+      reply:
+        lang === "bn"
+          ? "আমি **OrioAIHelp**, OrioLiveCall-এর অফিশিয়াল অ্যাসিস্ট্যান্ট। OrioLiveCall-এর মালিক ও নির্মাতা হলেন **princemahid**।"
+          : "I am **OrioAIHelp**, the official assistant for OrioLiveCall. The owner and creator of OrioLiveCall is **princemahid**.",
+      suggestedTab: "home",
+      suggestedLabel: lang === "bn" ? "হোম পেজ" : "Home",
+    };
+  }
+  if (q.includes("call log") || q.includes("call history") || q.includes("কল লগ") || q.includes("কল হিস্টোরি")) {
+    return {
+      reply:
+        lang === "bn"
+          ? "Messages ট্যাবের **Call Logs & History** চ্যানেলে আপনার সব Missed, Incoming ও Outgoing কল রেকর্ড দেখতে ও সিলেক্ট করে ডিলিট করতে পারবেন।"
+          : "Open **Call Logs & History** inside Messages to view all missed, incoming, outgoing, and declined video/audio calls, or use Select All & Delete.",
+      suggestedTab: "messages",
+      suggestedLabel: lang === "bn" ? "কল হিস্টোরি" : "Call Logs",
+      suggestedSubMode: "call_logs",
+    };
+  }
+  if (q.includes("ringtone") || q.includes("রিংটোন")) {
+    return {
+      reply:
+        lang === "bn"
+          ? "Settings পাতায় **Ringtone Picker** থেকে আপনার প্রিয় কল রিংটোন বা ১৫-সেকেন্ডের ক্রপড গান বাছাই ও সেভ করতে পারবেন।"
+          : "Open the **Ringtone Picker** in Settings (or inside a live call) to browse, crop 15s clips, or save your custom call ringtone.",
+      suggestedTab: "settings",
+      suggestedLabel: lang === "bn" ? "রিংটোন পিকার" : "Ringtone Picker",
+      suggestedSubMode: "ringtone_picker",
+    };
+  }
+  if (q.includes("audio call") || q.includes("voice call") || q.includes("অডিও কল") || q.includes("ভয়েস কল")) {
+    return {
+      reply:
+        lang === "bn"
+          ? "আমি সরাসরি অ্যাপের **Audio Call** ভিউ খুলে দিচ্ছি — পরিষ্কার ভয়েস কলে যেকোনো বন্ধুর সাথে ফ্রি কথা বলুন।"
+          : "You can start a crystal-clear free **Audio Call** right inside OrioLiveCall from the Audio Call view or any friend's profile.",
+      suggestedTab: "chat",
+      suggestedLabel: lang === "bn" ? "অডিও কল" : "Audio Call",
+      suggestedSubMode: "audio",
+    };
+  }
   if (q.includes("profile id") || q.includes("id") || q.includes("আইডি")) {
     return {
       reply:
         lang === "bn"
-          ? `আপনার অনন্য OrioLiveCall প্রোফাইল আইডি হলো **${pid}**। আপনি "My Profile" পাতায় গিয়ে এক ক্লিকে "Copy Profile ID" বা "Share Profile Link" ব্যবহার করতে পারেন এবং যেকোনো ক্রিয়েটরকে তাদের @username বা ORI-XXXXXX আইডি দিয়ে খুঁজতে পারেন।`
-          : `Your unique OrioLiveCall Profile ID is **${pid}**. Open **My Profile** to copy your ID or share your direct profile link, or search any creator by their @username or \`ORI-XXXXXX\` ID in Global Community or Discover Creators.`,
+          ? `আপনার অনন্য OrioLiveCall প্রোফাইল আইডি হলো **${pid}**। আপনি "My Profile" পাতায় গিয়ে এক ক্লিকে "Copy Profile ID" বা "Share Profile Link" ব্যবহার করতে পারেন এবং যেকোনো ইউজারকে তাদের \`ORI-XXXXXX\` আইডি দিয়ে খুঁজতে পারেন।`
+          : `Your unique OrioLiveCall Profile ID is **${pid}**. Open **My Profile** to copy your ID or share your direct profile link, or search anyone by their \`ORI-XXXXXX\` ID in Global Friends or Messages.`,
       suggestedTab: "profile",
       suggestedLabel: lang === "bn" ? "আমার প্রোফাইল দেখুন" : "Open My Profile",
-    };
-  }
-  if (q.includes("subscri") || q.includes("plan") || q.includes("member") || q.includes("সাবস্ক্র")) {
-    return {
-      reply:
-        lang === "bn"
-          ? "আমাদের Subscription Purchase Center-এ মাসিক (Monthly) ও বার্ষিক (Yearly) প্ল্যান এবং ক্রিয়েটর মেম্বারশিপ রয়েছে। ক্রয়ের আগে মূল্য, মেয়াদ, নবায়নের তারিখ ও বাতিলের নিয়ম স্পষ্টভাবে দেখানো হয়। ২৪ ঘণ্টার মধ্যে রিফান্ড ও যেকোনো সময় নবায়ন বাতিল করা যায়।"
-          : "Visit our **Subscription Purchase Center** to view Monthly & Yearly Platform Passes or individual Creator Memberships. Every plan shows exact pricing, duration, renewal/expiry dates, payment receipts, and one-click cancellation before checkout.",
-      suggestedTab: "subscriptions",
-      suggestedLabel: lang === "bn" ? "সাবস্ক্রিপশন সেন্টার" : "Subscription Center",
-    };
-  }
-  if (q.includes("pay") || q.includes("card") || q.includes("bank") || q.includes("bkash") || q.includes("টাকা") || q.includes("পেমেন্ট") || q.includes("wallet")) {
-    return {
-      reply:
-        lang === "bn"
-          ? "Payment Methods Center-এ আপনি ব্যাংক ট্রান্সফার, ডেবিট কার্ড, ক্রেডিট কার্ড এবং মোবাইল ব্যাংকিং (bKash/Nagad/Rocket) যুক্ত করতে ও ওয়ালেটে টাকা জমা করতে পারেন। সব কার্ড/ব্যাংক নম্বর মাস্ক করে সুরক্ষিত রাখা হয় এবং প্রতিটি লেনদেনের রসিদ পাওয়া যায়।"
-          : "In the **Payment Methods Center**, you can securely add Bank Transfer, Debit Card, Credit Card, or Mobile Banking (bKash, Nagad, Rocket) using masked storage, top up your Wallet, and resolve payment issues or disputes in Transaction History.",
-      suggestedTab: "payment-methods",
-      suggestedLabel: lang === "bn" ? "পেমেন্ট মেথড সেন্টার" : "Payment Methods Center",
     };
   }
   if (q.includes("live") || q.includes("video") || q.includes("লাইভ") || q.includes("ভিডিও")) {
     return {
       reply:
         lang === "bn"
-          ? "সকল পাবলিক ভিডিও এবং Free Live স্ট্রিম সম্পূর্ণ ফ্রি দেখা যায়। প্রিমিয়াম ভিডিও এবং প্রিমিয়াম লাইভের জন্য সক্রিয় সাবস্ক্রিপশন বা লাইভ পাস প্রয়োজন, এবং প্রাইভেট ভিডিও কেবল অনুমোদিত দর্শকদের জন্য সংরক্ষিত।"
-          : "All public videos in **Videos & Search** and **Free Live** streams are 100% free to watch! Premium videos/livestreams unlock with a verified membership or pass, while Private videos require explicit creator authorization.",
-      suggestedTab: "videos",
-      suggestedLabel: lang === "bn" ? "ফ্রি ভিডিও দেখুন" : "Browse Videos",
+          ? "Free Video Connect-এ আপনি রিয়েল-টাইম ফ্রি ১:১ ভিডিও ও অডিও কল করতে পারবেন — কোনো সার্ভার রেকর্ডিং ছাড়াই।"
+          : "Use **Free Video Connect** or **Private Friend Call** inside OrioLiveCall for real-time peer-to-peer HD video and voice calls with zero server recording.",
+      suggestedTab: "chat",
+      suggestedLabel: lang === "bn" ? "ভিডিও কল" : "Video Call",
+      suggestedSubMode: "video",
     };
   }
-  if (q.includes("widget") || q.includes("gitged") || q.includes("giget") || q.includes("security") || q.includes("নিরাপত্তা") || q.includes("উইজেট")) {
+  if (q.includes("guideline") || q.includes("গাইডলাইন")) {
     return {
       reply:
         lang === "bn"
-          ? "আমাদের সম্পূর্ণ **Security & Privacy Policy** পেজ এবং লাইভ **Privacy Guardian Widget** প্ল্যাটফর্মে যুক্ত রয়েছে। এখানে ১৮+ প্রাপ্তবয়স্ক নিশ্চিতকরণ, WebRTC জিরো রেকর্ডিং ও গুগল ফায়ারবেস ক্লাউড সিকিউরিটি সক্রিয় রয়েছে। আপনি যেকোনো ওয়েবসাইট বা প্রোফাইলে এই উইজেট এম্বেড করতে পারেন।"
-          : "Our dedicated **Security & Privacy Policy** page and interactive **Privacy Guardian Widget** are live! It guarantees server-verified 18+ adult assurance, WebRTC zero video recording, and Google Firebase protection. You can also copy the iframe embed snippet to place the verified badge on any webpage.",
+          ? "OrioLiveCall Safety Guidelines-এ ১৮+ প্রাপ্তবয়স্ক নিরাপত্তা ও কমিউনিটি নীতিমালা দেখতে পাবেন।"
+          : "Review our community safety rules and 18+ conduct policies in **Safety Guidelines**.",
+      suggestedTab: "guidelines",
+      suggestedLabel: lang === "bn" ? "গাইডলাইন" : "Guidelines",
+    };
+  }
+  if (q.includes("widget") || q.includes("security") || q.includes("privac") || q.includes("প্রাইভেসি") || q.includes("নিরাপত্তা")) {
+    return {
+      reply:
+        lang === "bn"
+          ? "আমাদের **Privacy Policy** পেজ এবং **Live Messaging** সেটিংসে প্রাইভেসি নিয়ন্ত্রণ, মেসেজ ডিলিট, ব্লক ও রিপোর্ট সুবিধা রয়েছে।"
+          : "Visit our **Privacy Policy** page or **Messages** settings to manage privacy controls, blocking, reporting, and our No Secret Recording policy.",
       suggestedTab: "privacy-policy",
-      suggestedLabel: lang === "bn" ? "নিরাপত্তা ও উইজেট সেন্টার" : "Open Security & Widget Center",
-    };
-  }
-  if (q.includes("privac") || q.includes("report") || q.includes("block") || q.includes("রিপোর্ট") || q.includes("প্রাইভেসি")) {
-    return {
-      reply:
-        lang === "bn"
-          ? "Live Messaging ও Settings-এ আপনি কে আপনাকে মেসেজ করতে পারবে (Followers / Subscribers / Everyone / Nobody) তা নির্ধারণ করতে পারেন এবং যেকোনো অননুমোদিত ব্যবহারকারী বা কনটেন্ট ব্লক ও রিপোর্ট করতে পারেন।"
-          : "Manage who can message you under **Live Messaging & Privacy Settings** (Followers, Subscribers, Everyone, or Nobody), or click the Flag/Report button on any profile, video, short, or livestream to alert our moderation team.",
-      suggestedTab: "messages",
-      suggestedLabel: lang === "bn" ? "প্রাইভেসি ও মেসেজ" : "Privacy & Messages",
+      suggestedLabel: lang === "bn" ? "প্রাইভেসি পলিসি" : "Privacy Policy",
     };
   }
   return {
     reply:
       lang === "bn"
-        ? "স্বাগতম **Orio AI Help Center**-এ! আমি অ্যাকাউন্ট তৈরি (Google Firebase বা ১৮+ ক্যালেন্ডার জন্মতারিখ), প্রোফাইল আইডি (`ORI-XXXXXX`), সাবস্ক্রিপশন প্ল্যান, পেমেন্ট মেথড, ফ্রি/প্রিমিয়াম ভিডিও, লাইভস্ট্রিম এবং রিপোর্ট ও প্রাইভেসি বিষয়ে সাহায্য করতে পারি। আপনার প্রশ্নটি লিখুন!"
-        : "Welcome to **Orio AI Help Center**! I can help you with creating/verifying your 18+ account, finding your `ORI-XXXXXX` Profile ID, Subscription Plans, Payment Methods (Bank, Debit/Credit Card, Mobile Banking), Free vs Premium Videos & Live, Privacy Settings, and Safety Reports.",
+        ? "স্বাগতম! আমি **OrioAIHelp**, OrioLiveCall-এর অফিশিয়াল অ্যাসিস্ট্যান্ট। ভিডিও/অডিও কল, মেসেজ, কল লগ, রিংটোন পিকার, প্রাইভেসি বা যেকোনো ভাষায় সাহায্যের জন্য আমাকে প্রশ্ন করুন বা ভয়েস কমান্ড দিন!"
+        : "Welcome! I am **OrioAIHelp**, the official assistant for OrioLiveCall (owned by **princemahid**). Ask me anything in any language or command me to open Home, Audio/Video Call, Messages, Call Logs, Ringtone Picker, Privacy/Guidelines, toggle theme/mute/camera, or open Multi-Select!",
     suggestedTab: "home",
-    suggestedLabel: lang === "bn" ? "হোম পাতা" : "Explore Platform",
+    suggestedLabel: lang === "bn" ? "হোম পাতা" : "Home",
   };
 }
 
+function buildHelpCenterSystemInstruction(lang: "en" | "bn", userContext: any, isOnlineFlag: boolean) {
+  return `You are "OrioAIHelp", official multilingual assistant for OrioLiveCall.
+Rules:
+- Owner/creator of OrioLiveCall is "princemahid".
+- Match the user's language (fallback: ${lang === "bn" ? "Bengali" : "English"}).
+- Never claim to auto-close/redirect the page unless explicitly ordered. Never trigger ads/popups. Never invent email addresses.
+- Features: Free Video Connect & Audio Call (WebRTC, no recording), Friend Calls by \`ORI-XXXXXX\`, Call Logs with Select All & Delete, My Music (full songs in-call) & 15s Ringtone Cropper, Privacy/Block/Report, Light/Dark mode.
+User: ${userContext?.name || "Member"} (${userContext?.profileId || "ORI-USER"}), ${isOnlineFlag ? "Online" : "Offline"}.
+Reply concisely (2-3 crisp sentences). Use **bold** sparingly.`;
+}
+
+function formatHelpCenterInput(question: string, history: any[]): string {
+  const recentHistory = Array.isArray(history)
+    ? history
+        .slice(-4)
+        .filter((h: any) => h && typeof h.text === "string" && h.text.trim())
+        .map((h: any) => `${h.role === "user" ? "U" : "A"}: ${h.text.trim().slice(0, 280)}`)
+        .join("\n")
+    : "";
+  return recentHistory
+    ? `${recentHistory}\nU: ${question.trim()}\nA:`
+    : question.trim();
+}
+
+const ALLOWED_HELP_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
+function normalizeUploadedHelpImage(rawImage: any): { data: string; mimeType: string } | null {
+  if (!rawImage || typeof rawImage !== "object") return null;
+  const rawMime = String(rawImage.mimeType || rawImage.mime_type || "").trim().toLowerCase();
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  if (!ALLOWED_HELP_IMAGE_MIMES.has(mimeType)) return null;
+  let data = String(rawImage.data || "").trim();
+  if (data.startsWith("data:")) {
+    const commaIdx = data.indexOf(",");
+    if (commaIdx !== -1) data = data.slice(commaIdx + 1);
+  }
+  if (!data || data.length > 12_000_000) return null;
+  return { data, mimeType };
+}
+
+function buildMultimodalHelpInput(
+  question: string,
+  history: any[],
+  image: { data: string; mimeType: string } | null,
+  lang: "en" | "bn"
+): string | Array<{ type: "image"; mime_type: string; data: string } | { type: "text"; text: string }> {
+  const effectiveQuestion =
+    question.trim() ||
+    (lang === "bn"
+      ? "এই ছবিটি বিশ্লেষণ করুন এবং বিস্তারিত বলুন।"
+      : "Please analyze and describe this uploaded photo clearly.");
+  const textInput = formatHelpCenterInput(effectiveQuestion, history);
+  if (!image) return textInput;
+  return [
+    {
+      type: "image",
+      mime_type: image.mimeType,
+      data: image.data,
+    },
+    {
+      type: "text",
+      text: textInput,
+    },
+  ];
+}
+
 app.post("/api/gemini/help-center", async (req, res) => {
-  const { question, language, history, userContext } = req.body || {};
+  const { question, language, history, userContext, image } = req.body || {};
   const lang: "en" | "bn" = language === "bn" ? "bn" : "en";
-  if (!question || typeof question !== "string") {
-    return res.status(400).json({ error: "Question is required" });
+  const safeQuestion = typeof question === "string" ? question.trim() : "";
+  const validImage = normalizeUploadedHelpImage(image);
+  if (!safeQuestion && !validImage) {
+    return res.status(400).json({ error: "Question or photo is required" });
   }
 
-  const fallback = buildDeterministicHelpFallback(question, lang, userContext);
+  const startedAt = Date.now();
+  const navHint = buildDeterministicHelpFallback(safeQuestion || "help", lang, userContext);
 
-  try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.json(fallback);
+  // Instant fast-path reply (sub-5ms, skips LLM round-trip for greetings/owner/nav)
+  if (!validImage) {
+    const instant = matchInstantHelpReply(safeQuestion, lang, userContext);
+    if (instant) {
+      return res.json({
+        reply: instant.reply,
+        model: "orio-fastpath",
+        cached: true,
+        latencyMs: Date.now() - startedAt,
+        suggestedTab: instant.suggestedTab,
+        suggestedLabel: instant.suggestedLabel,
+        suggestedSubMode: (instant as any).suggestedSubMode,
+      });
     }
 
-    const systemInstruction = `You are "Orio AI Help Center", the official bilingual (English and Bengali) support assistant for the OrioLiveCall platform ("Meet the World. Talk Beyond Borders.").
-Only state real OrioLiveCall features:
-1. Account Creation: Sign in with Google (Firebase Auth) OR register with 18+ Calendar Date of Birth + License Disclaimer agreement. Every account gets a unique immutable Profile ID like "ORI-100001".
-2. Easy Profile ID System: Users view/copy their ORI-XXXXXX Profile ID on My Profile, share their "?profile=ORI-XXXXXX" link, and search creators by username or Profile ID in Global Community / Discover Creators.
-3. Subscription Purchase Center: Platform All-Access Pass & individual Creator Memberships (Monthly 30-day & Yearly 365-day). Unlocks Premium Videos, Premium Livestreams, and Subscriber Priority Text Messaging (never claim unlimited messaging includes unlimited video calling). Price, duration, renewal date, expiry date, auto-renew toggle, cancel anytime, 24h refund guarantee, and receipts are visible before and after purchase.
-4. Payment Methods Center: Supports Bank Transfer, Debit Card, Credit Card, and Mobile Banking (bKash, Nagad, Rocket) with masked account storage (never stores CVV or raw full card numbers), default method selection, Wallet Top-Up, and Transaction History receipts/disputes.
-5. Videos & Livestreams: Public videos and Free Live are 100% free. Private videos require creator approval; Premium videos/live require active subscription/pass enforced on backend. Strictly non-explicit safe content (18+).
-6. Privacy & Moderation: Messaging privacy settings (followers/subscribers/everyone/nobody), Message Requests inbox, Block & Report buttons on videos, shorts, livestreams, messages, and profiles.
+    const cacheKey = `${lang}:${safeQuestion.toLowerCase().replace(/\s+/g, " ").slice(0, 180)}`;
+    const cached = getCachedHelpReply(cacheKey);
+    if (cached && (!Array.isArray(history) || history.length <= 2)) {
+      return res.json({
+        reply: cached.reply,
+        model: "orio-cache",
+        cached: true,
+        latencyMs: Date.now() - startedAt,
+        suggestedTab: cached.suggestedTab,
+        suggestedLabel: cached.suggestedLabel,
+        suggestedSubMode: cached.suggestedSubMode,
+      });
+    }
+  }
 
-Current signed-in user context: Profile ID=${userContext?.profileId || "ORI-100004"}, Name=${userContext?.name || "Member"}, Balance=$${userContext?.balance ?? "250.00"} USD, Active Subscriptions=${userContext?.activeSubsCount ?? 0}.
-Respond concisely (2-4 clear sentences) in ${lang === "bn" ? "Bengali (বাংলা) with key feature names clear" : "English (or Bengali if the user wrote in Bengali)"}. Do not invent fake fees, URLs, or features.`;
-
-    const recentHistory = Array.isArray(history)
-      ? history
-          .slice(-6)
-          .map((h: any) => `${h.role === "user" ? "User" : "HelpCenter"}: ${h.text}`)
-          .join("\n")
-      : "";
-
-    const contents = recentHistory
-      ? `${recentHistory}\nUser: ${question}\nHelpCenter:`
-      : `User: ${question}\nHelpCenter:`;
-
-    const aiResp = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents,
-      config: { systemInstruction },
+  if (!process.env.GEMINI_API_KEY) {
+    return res.json({
+      reply: navHint.reply,
+      model: "orio-fallback",
+      latencyMs: Date.now() - startedAt,
+      suggestedTab: navHint.suggestedTab,
+      suggestedLabel: navHint.suggestedLabel,
+      suggestedSubMode: (navHint as any).suggestedSubMode,
     });
+  }
 
-    const reply = (aiResp.text || "").trim() || fallback.reply;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("AI_FAST_TIMEOUT")), 10000)
+    );
+    const interaction: any = await Promise.race([
+      ai.interactions.create({
+        model: "gemini-helium",
+        input: buildMultimodalHelpInput(safeQuestion, history, validImage, lang),
+        system_instruction: buildHelpCenterSystemInstruction(lang, userContext, true),
+        generation_config: {
+          thinking_level: "minimal",
+          max_output_tokens: 380,
+        },
+        store: false,
+      }),
+      timeoutPromise,
+    ]);
+
+    const reply = (interaction?.output_text || "").trim();
+    if (!reply) {
+      return res.json({
+        reply: navHint.reply,
+        model: "orio-fallback",
+        latencyMs: Date.now() - startedAt,
+        suggestedTab: navHint.suggestedTab,
+        suggestedLabel: navHint.suggestedLabel,
+      });
+    }
+
+    if (!validImage && (!Array.isArray(history) || history.length <= 2)) {
+      const cacheKey = `${lang}:${safeQuestion.toLowerCase().replace(/\s+/g, " ").slice(0, 180)}`;
+      setCachedHelpReply(cacheKey, {
+        reply,
+        suggestedTab: navHint.suggestedTab,
+        suggestedLabel: navHint.suggestedLabel,
+        suggestedSubMode: (navHint as any).suggestedSubMode,
+      });
+    }
+
     res.json({
       reply,
-      suggestedTab: fallback.suggestedTab,
-      suggestedLabel: fallback.suggestedLabel,
+      model: "gemini-helium",
+      latencyMs: Date.now() - startedAt,
+      suggestedTab: validImage ? undefined : navHint.suggestedTab,
+      suggestedLabel: validImage ? undefined : navHint.suggestedLabel,
+      suggestedSubMode: validImage ? undefined : (navHint as any).suggestedSubMode,
     });
-  } catch (err) {
-    console.warn("Help center Gemini fallback used:", err);
-    res.json(fallback);
+  } catch (err: any) {
+    console.error("Help center fast AI agent error:", err?.message || err);
+    if (err?.message === "AI_FAST_TIMEOUT") {
+      return res.json({
+        reply: navHint.reply,
+        model: "orio-fallback",
+        latencyMs: Date.now() - startedAt,
+        suggestedTab: validImage ? undefined : navHint.suggestedTab,
+        suggestedLabel: validImage ? undefined : navHint.suggestedLabel,
+        suggestedSubMode: validImage ? undefined : (navHint as any).suggestedSubMode,
+      });
+    }
+    const msg =
+      err?.status === 429
+        ? "AI Agent rate limit reached. Please wait a moment and try again."
+        : "Unable to reach the AI Agent right now. Please try again.";
+    res.status(err?.status === 429 ? 429 : 502).json({ error: msg });
+  }
+});
+
+// Ultra-Fast Streaming SSE endpoint for OrioAIHelp (instant fast-path + TTL cache + Gemini streaming)
+app.post("/api/gemini/help-center/stream", async (req, res) => {
+  const { question, language, history, userContext, image } = req.body || {};
+  const lang: "en" | "bn" = language === "bn" ? "bn" : "en";
+  const safeQuestion = typeof question === "string" ? question.trim() : "";
+  const validImage = normalizeUploadedHelpImage(image);
+  if (!safeQuestion && !validImage) {
+    return res.status(400).json({ error: "Question or photo is required" });
+  }
+
+  const navHint = buildDeterministicHelpFallback(safeQuestion || "help", lang, userContext);
+  const startedAt = Date.now();
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  let clientClosed = false;
+  req.on("close", () => {
+    clientClosed = true;
+  });
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  // Instant fast-path or cache hit (sub-5ms TTFB!)
+  const cacheKey = `${lang}:${safeQuestion.toLowerCase().replace(/\s+/g, " ").slice(0, 180)}`;
+  const isCacheable = !validImage && (!Array.isArray(history) || history.length <= 2);
+  if (!validImage) {
+    const instant = matchInstantHelpReply(safeQuestion, lang, userContext);
+    if (instant) {
+      sendEvent({
+        type: "meta",
+        model: "orio-fastpath",
+        cached: true,
+        suggestedTab: instant.suggestedTab,
+        suggestedLabel: instant.suggestedLabel,
+        suggestedSubMode: (instant as any).suggestedSubMode,
+      });
+      sendEvent({ type: "delta", text: instant.reply });
+      sendEvent({ type: "done", latencyMs: Date.now() - startedAt });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    if (isCacheable) {
+      const cached = getCachedHelpReply(cacheKey);
+      if (cached) {
+        sendEvent({
+          type: "meta",
+          model: "orio-cache",
+          cached: true,
+          suggestedTab: cached.suggestedTab,
+          suggestedLabel: cached.suggestedLabel,
+          suggestedSubMode: cached.suggestedSubMode,
+        });
+        sendEvent({ type: "delta", text: cached.reply });
+        sendEvent({ type: "done", latencyMs: Date.now() - startedAt });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+    }
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    sendEvent({
+      type: "meta",
+      model: "orio-fallback",
+      suggestedTab: navHint.suggestedTab,
+      suggestedLabel: navHint.suggestedLabel,
+      suggestedSubMode: (navHint as any).suggestedSubMode,
+    });
+    sendEvent({ type: "delta", text: navHint.reply });
+    sendEvent({ type: "done", latencyMs: Date.now() - startedAt });
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
+  sendEvent({
+    type: "meta",
+    model: "gemini-helium",
+    suggestedTab: validImage ? undefined : navHint.suggestedTab,
+    suggestedLabel: validImage ? undefined : navHint.suggestedLabel,
+    suggestedSubMode: validImage ? undefined : (navHint as any).suggestedSubMode,
+  });
+
+  let fullReply = "";
+  try {
+    const stream = await ai.interactions.create({
+      model: "gemini-helium",
+      input: buildMultimodalHelpInput(safeQuestion, history, validImage, lang),
+      system_instruction: buildHelpCenterSystemInstruction(lang, userContext, true),
+      generation_config: {
+        thinking_level: "minimal",
+        max_output_tokens: 380,
+      },
+      stream: true,
+      store: false,
+    });
+
+    for await (const event of stream) {
+      if (clientClosed || res.writableEnded) break;
+      if (event.event_type === "step.delta" && event.delta?.type === "text" && event.delta.text) {
+        fullReply += event.delta.text;
+        sendEvent({ type: "delta", text: event.delta.text });
+      }
+    }
+
+    if (isCacheable && fullReply.trim()) {
+      setCachedHelpReply(cacheKey, {
+        reply: fullReply.trim(),
+        suggestedTab: navHint.suggestedTab,
+        suggestedLabel: navHint.suggestedLabel,
+        suggestedSubMode: (navHint as any).suggestedSubMode,
+      });
+    }
+
+    sendEvent({ type: "done", latencyMs: Date.now() - startedAt });
+  } catch (err: any) {
+    console.error("Help center streaming AI error:", err?.message || err);
+    if (!fullReply.trim()) {
+      sendEvent({ type: "delta", text: navHint.reply });
+      sendEvent({ type: "done", latencyMs: Date.now() - startedAt });
+    } else {
+      sendEvent({
+        type: "error",
+        error:
+          err?.status === 429
+            ? "AI Agent rate limit reached. Please wait a moment and try again."
+            : "AI Agent stream interrupted. Please try again.",
+      });
+    }
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// Strict sanitizer for model-generated vector SVG graphics (rendered inertly via data URL / canvas)
+function sanitizeGeneratedSvg(raw: string): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw
+    .replace(/```(?:svg|xml)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const match = trimmed.match(/<svg[\s\S]*?<\/svg>/i);
+  if (!match) return null;
+
+  let svg = match[0];
+  // Remove dangerous elements completely
+  svg = svg
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
+    .replace(/<embed[\s\S]*?>/gi, "")
+    .replace(/<object[\s\S]*?<\/object>/gi, "")
+    .replace(/<image[\s\S]*?(?:\/>|<\/image>)/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+(?:href|xlink:href)\s*=\s*(?:"(?!#)[^"]*"|'(?!#)[^']*')/gi, "")
+    .replace(/javascript:/gi, "")
+    .replace(/@import/gi, "")
+    .replace(/url\(\s*['"]?\s*(?!#)[^)]+\)/gi, "none");
+
+  if (!/\bxmlns\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  return svg;
+}
+
+// Free Unlimited AI Vector / Graphic Studio (uses gemini-helium — no paid key needed)
+app.post("/api/gemini/help-center/create-svg", async (req, res) => {
+  const { prompt, style, aspectRatio } = req.body || {};
+  const safePrompt = typeof prompt === "string" ? prompt.trim().slice(0, 600) : "";
+  if (!safePrompt) {
+    return res.status(400).json({ error: "Please describe the graphic you want to create." });
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({
+      error: "AI API key is not configured on the server. Please check Settings > Secrets.",
+    });
+  }
+
+  const ratioMap: Record<string, { w: number; h: number }> = {
+    "1:1": { w: 1024, h: 1024 },
+    "16:9": { w: 1280, h: 720 },
+    "9:16": { w: 720, h: 1280 },
+  };
+  const dims = ratioMap[String(aspectRatio || "1:1")] || ratioMap["1:1"];
+  const safeStyle = typeof style === "string" ? style.trim().slice(0, 80) : "Modern Vector";
+
+  const startedAt = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction: [
+        "You are an expert vector graphic designer and illustrator.",
+        "Return ONLY a single, complete, self-contained, richly detailed <svg>...</svg> element with NO markdown fences, NO explanation, and NO extra text.",
+        `Use xmlns="http://www.w3.org/2000/svg" and viewBox="0 0 ${dims.w} ${dims.h}" width="${dims.w}" height="${dims.h}".`,
+        "Use rich layered <defs> gradients (linearGradient/radialGradient), soft glow filters (feGaussianBlur), clean geometric paths, shadows, highlights, and balanced composition.",
+        "Never include <script>, <foreignObject>, <style>, <image>, external URLs, or event handler attributes.",
+      ].join(" "),
+      input: `Design a stunning high-craft ${safeStyle} vector artwork for: ${safePrompt}`,
+      generation_config: {
+        thinking_level: "low",
+      },
+      store: false,
+    });
+
+    const sanitized = sanitizeGeneratedSvg(interaction.output_text || "");
+    if (!sanitized) {
+      return res.status(502).json({
+        error: "Could not produce valid SVG artwork for that prompt. Please try rephrasing.",
+      });
+    }
+
+    res.json({
+      svg: sanitized,
+      width: dims.w,
+      height: dims.h,
+      model: "gemini-helium",
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free SVG vector generation error:", err);
+    const status = err?.status === 429 ? 429 : 502;
+    const msg =
+      status === 429
+        ? "Server quota reached briefly. Please wait a moment and try again."
+        : "Unable to create vector graphic right now. Please try again.";
+    res.status(status).json({ error: msg });
+  }
+});
+
+// --- FREE AI TOOL SUITE (ZERO PAID KEY NEEDED) ---
+
+// --- REAL MULTI-ENGINE INTERNET WEBSITE & VIDEO SEARCH HELPERS ---
+interface WebSearchSourceItem {
+  url: string;
+  title: string;
+  snippet?: string;
+}
+
+interface WebSearchVideoItem {
+  id: string;
+  title: string;
+  channel: string;
+  duration?: string;
+  views?: string;
+  thumbnail: string;
+  url: string;
+}
+
+function decodeHtmlEntities(str: string): string {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function decodeBingRedirectUrl(rawHref: string): string {
+  const clean = decodeHtmlEntities(rawHref);
+  try {
+    const parsed = new URL(clean);
+    if (parsed.hostname.endsWith("bing.com") && parsed.searchParams.has("u")) {
+      const encoded = parsed.searchParams.get("u") || "";
+      if (encoded.startsWith("a1")) {
+        const b64 = encoded.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+        const decoded = Buffer.from(b64, "base64").toString("utf8");
+        if (/^https?:\/\//i.test(decoded)) return decoded;
+      }
+    }
+  } catch {}
+  return clean;
+}
+
+const SEARCH_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+  "about", "what", "when", "where", "which", "how", "why", "who", "latest", "news", "best", "top",
+  "new", "find", "search", "web", "online", "free", "video", "videos", "site", "website", "info",
+  "information", "tutorial", "guide", "please", "tell", "show", "give", "into", "over", "after",
+  "এর", "ও", "এবং", "করে", "করা", "হয়", "হয়", "জন্য", "থেকে", "কি", "কী", "খবর", "ভিডিও", "সার্চ",
+]);
+
+const UNSAFE_OR_SPAM_DOMAIN_RE =
+  /(^|\.)(kaskus\.co\.id|xvideos\.|xnxx\.|pornhub\.|xhamster\.|redtube\.|youporn\.|stripchat\.|chaturbate\.|bongacams\.|onlyfans\.|zh-hans\.|zh-hant\.|baike\.baidu\.|zhihu\.com|csdn\.net)/i;
+
+function extractSearchKeywords(query: string): string[] {
+  return String(query || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !SEARCH_STOP_WORDS.has(w));
+}
+
+function isCleanAndRelevantResult(
+  url: string,
+  title: string,
+  snippet: string | undefined,
+  keywords: string[],
+  queryHasCjk: boolean
+): boolean {
+  try {
+    const parsed = new URL(url);
+    if (UNSAFE_OR_SPAM_DOMAIN_RE.test(parsed.hostname)) return false;
+  } catch {
+    return false;
+  }
+  const combined = `${title} ${snippet || ""} ${url}`.toLowerCase();
+  if (!queryHasCjk && /[\u4E00-\u9FFF]{3,}/.test(`${title} ${snippet || ""}`)) {
+    return false;
+  }
+  if (keywords.length === 0) return true;
+  return keywords.some((kw) => combined.includes(kw));
+}
+
+async function fetchLiveWebResults(query: string, lang: "en" | "bn"): Promise<WebSearchSourceItem[]> {
+  const results: WebSearchSourceItem[] = [];
+  const seenUrls = new Set<string>();
+  const keywords = extractSearchKeywords(query);
+  const queryHasCjk = /[\u4E00-\u9FFF]/.test(query);
+
+  const addResult = (
+    url: string,
+    title: string,
+    snippet?: string,
+    requireRelevance = true
+  ) => {
+    const cleanUrl = String(url || "").trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) return;
+    const cleanTitle = decodeHtmlEntities(title || cleanUrl).slice(0, 140);
+    const cleanSnippet = snippet ? decodeHtmlEntities(snippet).slice(0, 240) : undefined;
+    if (
+      requireRelevance &&
+      !isCleanAndRelevantResult(cleanUrl, cleanTitle, cleanSnippet, keywords, queryHasCjk)
+    ) {
+      return;
+    }
+    const norm = cleanUrl.replace(/\/+$/, "").toLowerCase();
+    if (seenUrls.has(norm)) return;
+    seenUrls.add(norm);
+    results.push({ url: cleanUrl, title: cleanTitle, snippet: cleanSnippet });
+  };
+
+  const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  const hasBengali = /[\u0980-\u09FF]/.test(query);
+  const wikiLang = hasBengali || lang === "bn" ? "bn" : "en";
+
+  const bingResults: WebSearchSourceItem[] = [];
+  const ddgResults: WebSearchSourceItem[] = [];
+  const wikiResults: WebSearchSourceItem[] = [];
+  const gnewsResults: WebSearchSourceItem[] = [];
+
+  const pushScoped = (
+    target: WebSearchSourceItem[],
+    url: string,
+    title: string,
+    snippet?: string
+  ) => {
+    const cleanUrl = String(url || "").trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) return;
+    const cleanTitle = decodeHtmlEntities(title || cleanUrl).slice(0, 140);
+    const cleanSnippet = snippet ? decodeHtmlEntities(snippet).slice(0, 240) : undefined;
+    if (!isCleanAndRelevantResult(cleanUrl, cleanTitle, cleanSnippet, keywords, queryHasCjk)) {
+      return;
+    }
+    target.push({ url: cleanUrl, title: cleanTitle, snippet: cleanSnippet });
+  };
+
+  const ddgPromise = (async () => {
+    try {
+      const resp = await fetch(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+        { headers: { "User-Agent": ua }, signal: AbortSignal.timeout(4500) }
+      );
+      if (!resp.ok) return;
+      const data: any = await resp.json();
+      if (data?.AbstractURL && data?.Heading) {
+        pushScoped(ddgResults, data.AbstractURL, data.Heading, data.AbstractText);
+      }
+      const topics = Array.isArray(data?.RelatedTopics) ? data.RelatedTopics : [];
+      for (const t of topics.slice(0, 5)) {
+        if (t?.FirstURL && t?.Text) {
+          pushScoped(ddgResults, t.FirstURL, t.Text.split(" - ")[0] || t.Text, t.Text);
+        }
+      }
+    } catch {}
+  })();
+
+  const wikiPromise = (async () => {
+    try {
+      const resp = await fetch(
+        `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=4`,
+        { headers: { "User-Agent": "OrioLiveCallSearch/1.0" }, signal: AbortSignal.timeout(4500) }
+      );
+      if (!resp.ok) return;
+      const data: any = await resp.json();
+      const hits = data?.query?.search || [];
+      for (const h of hits) {
+        if (h?.title) {
+          const url = `https://${wikiLang}.wikipedia.org/wiki/${encodeURIComponent(String(h.title).replace(/\s+/g, "_"))}`;
+          pushScoped(wikiResults, url, String(h.title), String(h.snippet || ""));
+        }
+      }
+    } catch {}
+  })();
+
+  const gnewsPromise = (async () => {
+    try {
+      const rssUrl = hasBengali || lang === "bn"
+        ? `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=bn&gl=BD&ceid=BD:bn`
+        : `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
+      const resp = await fetch(rssUrl, {
+        headers: { "User-Agent": ua },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) return;
+      const xml = await resp.text();
+      const items = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+      for (const item of items.slice(0, 6)) {
+        const titleMatch = item.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+        const linkMatch = item.match(/<link>([\s\S]*?)<\/link>/i);
+        const sourceMatch = item.match(/<source[^>]*url="([^"]+)"[^>]*>([\s\S]*?)<\/source>/i);
+        const pubMatch = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+        const title = titleMatch ? decodeHtmlEntities(titleMatch[1]) : "";
+        const link = linkMatch ? decodeHtmlEntities(linkMatch[1]) : "";
+        const sourceName = sourceMatch ? decodeHtmlEntities(sourceMatch[2]) : "";
+        const pubDate = pubMatch ? decodeHtmlEntities(pubMatch[1]).replace(/\s+\d{2}:\d{2}:\d{2}.*$/, "") : "";
+        const snippet = [sourceName, pubDate].filter(Boolean).join(" • ");
+        if (link && title) pushScoped(gnewsResults, link, title, snippet);
+      }
+    } catch {}
+  })();
+
+  const bingPromise = (async () => {
+    try {
+      const mkt = hasBengali ? "bn-BD" : "en-US";
+      const cc = hasBengali ? "BD" : "US";
+      const resp = await fetch(
+        `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=${hasBengali ? "bn" : "en"}&mkt=${mkt}&cc=${cc}&adlt=strict`,
+        { headers: { "User-Agent": ua, "Accept-Language": hasBengali ? "bn,en;q=0.8" : "en-US,en;q=0.9" }, signal: AbortSignal.timeout(5000) }
+      );
+      if (!resp.ok) return;
+      const html = await resp.text();
+      const blocks = html.match(/<li class="b_algo"[\s\S]*?<\/li>/gi) || [];
+      for (const block of blocks.slice(0, 8)) {
+        const linkMatch = block.match(/<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+        if (!linkMatch) continue;
+        const url = decodeBingRedirectUrl(linkMatch[1]);
+        const title = decodeHtmlEntities(linkMatch[2]);
+        const snipMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+        const snippet = snipMatch ? decodeHtmlEntities(snipMatch[1]) : undefined;
+        if (url && title) pushScoped(bingResults, url, title, snippet);
+      }
+    } catch {}
+  })();
+
+  await Promise.allSettled([ddgPromise, gnewsPromise, wikiPromise, bingPromise]);
+
+  // Prioritize trusted, clean, relevant sources first (DuckDuckGo + Google News + Wikipedia + filtered Bing)
+  for (const r of [...ddgResults, ...gnewsResults.slice(0, 5), ...bingResults.slice(0, 4), ...wikiResults.slice(0, 3)]) {
+    addResult(r.url, r.title, r.snippet, false);
+    if (results.length >= 8) break;
+  }
+
+  return results;
+}
+
+function formatSecondsDuration(seconds: number): string | undefined {
+  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+async function fetchLiveYouTubeVideos(query: string): Promise<WebSearchVideoItem[]> {
+  const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+  const ytPromise = (async (): Promise<WebSearchVideoItem[]> => {
+    try {
+      const resp = await fetch(
+        `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en`,
+        { headers: { "User-Agent": ua, "Accept-Language": "en-US,en;q=0.9" }, signal: AbortSignal.timeout(6000) }
+      );
+      if (!resp.ok) return [];
+      const html = await resp.text();
+      const jsonMatch = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+      const videos: WebSearchVideoItem[] = [];
+      const seen = new Set<string>();
+
+      if (jsonMatch?.[1]) {
+        const data = JSON.parse(jsonMatch[1]);
+        const contents =
+          data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+        for (const section of contents) {
+          const items = section?.itemSectionRenderer?.contents || [];
+          for (const item of items) {
+            const vr = item?.videoRenderer;
+            if (!vr?.videoId || seen.has(vr.videoId)) continue;
+            seen.add(vr.videoId);
+            const id = String(vr.videoId);
+            const title =
+              vr.title?.runs?.map((r: any) => r.text).join("") ||
+              vr.title?.simpleText ||
+              "Watch Video";
+            const channel =
+              vr.ownerText?.runs?.map((r: any) => r.text).join("") ||
+              vr.longBylineText?.runs?.map((r: any) => r.text).join("") ||
+              "YouTube";
+            const duration = vr.lengthText?.simpleText || undefined;
+            const views = vr.shortViewCountText?.simpleText || vr.viewCountText?.simpleText || undefined;
+            videos.push({
+              id,
+              title: String(title).slice(0, 120),
+              channel: String(channel).slice(0, 60),
+              duration,
+              views,
+              thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+              url: `https://www.youtube.com/watch?v=${id}`,
+            });
+            if (videos.length >= 6) break;
+          }
+          if (videos.length >= 6) break;
+        }
+      } else {
+        const ids = Array.from(new Set(Array.from(html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)).map((m) => m[1])));
+        for (const id of ids.slice(0, 6)) {
+          videos.push({
+            id,
+            title: `${query} — Video`,
+            channel: "YouTube",
+            thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+            url: `https://www.youtube.com/watch?v=${id}`,
+          });
+        }
+      }
+      return videos;
+    } catch {
+      return [];
+    }
+  })();
+
+  const dmPromise = (async (): Promise<WebSearchVideoItem[]> => {
+    try {
+      const resp = await fetch(
+        `https://api.dailymotion.com/videos?search=${encodeURIComponent(query)}&fields=id,title,owner.screenname,duration,thumbnail_360_url,url,views_total&limit=3`,
+        { headers: { "User-Agent": ua }, signal: AbortSignal.timeout(4500) }
+      );
+      if (!resp.ok) return [];
+      const data: any = await resp.json();
+      const list = Array.isArray(data?.list) ? data.list : [];
+      return list
+        .filter((v: any) => v?.id && v?.url && v?.title)
+        .map((v: any) => ({
+          id: `dm_${v.id}`,
+          title: String(v.title).slice(0, 120),
+          channel: `${String(v["owner.screenname"] || "Creator")} • Dailymotion`.slice(0, 60),
+          duration: formatSecondsDuration(Number(v.duration)),
+          views: Number(v.views_total) > 0 ? `${Number(v.views_total).toLocaleString()} views` : undefined,
+          thumbnail: String(v.thumbnail_360_url || ""),
+          url: String(v.url),
+        }));
+    } catch {
+      return [];
+    }
+  })();
+
+  const [ytRes, dmRes] = await Promise.allSettled([ytPromise, dmPromise]);
+  const yt = ytRes.status === "fulfilled" ? ytRes.value : [];
+  const dm = dmRes.status === "fulfilled" ? dmRes.value : [];
+  return [...yt, ...dm.slice(0, yt.length >= 6 ? 2 : 3)].slice(0, 8);
+}
+
+async function performSmartWebAndVideoSearch(
+  query: string,
+  lang: "en" | "bn",
+  searchType: "all" | "web" | "videos" = "all"
+): Promise<{
+  answer: string;
+  sources: WebSearchSourceItem[];
+  videos: WebSearchVideoItem[];
+  engine: string;
+}> {
+  const [webFallback, videos] = await Promise.all([
+    searchType === "videos" ? Promise.resolve([]) : fetchLiveWebResults(query, lang),
+    searchType === "web" ? Promise.resolve([]) : fetchLiveYouTubeVideos(query),
+  ]);
+
+  let answer = "";
+  let sources: WebSearchSourceItem[] = webFallback;
+  let engine = searchType === "videos" ? "youtube_live" : "live_web";
+
+  if (searchType !== "videos" && process.env.GEMINI_API_KEY) {
+    const langHint = lang === "bn" ? "Answer clearly and concisely in Bengali (Bangla)." : "Answer clearly and concisely in English.";
+    // Try summarizing live fetched web results first (fast, reliable, avoids google_search 429 limits)
+    if (webFallback.length > 0) {
+      try {
+        const contextText = webFallback
+          .slice(0, 6)
+          .map((r, i) => `${i + 1}. ${r.title} (${r.url})\n   ${r.snippet || ""}`)
+          .join("\n");
+        const interaction = await ai.interactions.create({
+          model: "gemini-helium",
+          system_instruction: `You are a fast web & video search assistant. Summarize the most helpful answer from the live search results below in 2-4 crisp bullet points or sentences. Do not invent facts. ${langHint}`,
+          input: `Query: ${query}\n\nLive Search Results:\n${contextText}`,
+          generation_config: { thinking_level: "minimal" },
+          store: false,
+        });
+        answer = (interaction.output_text || "").trim();
+        engine = "live_web_ai";
+      } catch {
+        // Fallback: return crisp snippet summary directly so search still works!
+        answer = webFallback
+          .slice(0, 3)
+          .map((r) => `• ${r.title}${r.snippet ? ` — ${r.snippet}` : ""}`)
+          .join("\n");
+        engine = "live_web";
+      }
+    } else {
+      // No Bing/Wiki/DDG hits — try Gemini google_search grounding as fallback
+      try {
+        const interaction = await ai.interactions.create({
+          model: "gemini-helium",
+          system_instruction: `Use Google Search results accurately and answer concisely. ${langHint}`,
+          input: query,
+          tools: [{ type: "google_search" }],
+          store: false,
+        });
+        answer = (interaction.output_text || "").trim();
+        const grounded: WebSearchSourceItem[] = [];
+        const seen = new Set<string>();
+        for (const step of interaction.steps ?? []) {
+          if (step.type === "model_output") {
+            for (const block of step.content ?? []) {
+              if (block.type === "text") {
+                for (const ann of (block as any).annotations ?? []) {
+                  if (ann?.type === "url_citation" && ann.url && !seen.has(ann.url)) {
+                    seen.add(ann.url);
+                    grounded.push({ url: String(ann.url), title: ann.title ? String(ann.title) : String(ann.url) });
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (grounded.length > 0) sources = grounded;
+        engine = "google_grounding";
+      } catch {
+        answer = "";
+      }
+    }
+  } else if (searchType === "videos") {
+    answer =
+      videos.length > 0
+        ? lang === "bn"
+          ? `"${query}"-এর জন্য ইন্টারনেট থেকে ${videos.length}টি ভিডিও পাওয়া গেছে:`
+          : `Found ${videos.length} live videos for "${query}":`
+        : lang === "bn"
+        ? `"${query}"-এর জন্য কোনো ভিডিও পাওয়া যায়নি।`
+        : `No videos found for "${query}".`;
+  }
+
+  return { answer, sources, videos, engine };
+}
+
+// 1. Live Multi-Engine Internet Website & Video Search (never fails silently on 429)
+app.post("/api/gemini/tools/web-search", async (req, res) => {
+  const { query, language, type } = req.body || {};
+  const safeQuery = typeof query === "string" ? query.trim().slice(0, 600) : "";
+  if (!safeQuery) {
+    return res.status(400).json({ error: "Please enter a search query." });
+  }
+
+  const lang: "en" | "bn" = language === "bn" ? "bn" : "en";
+  const searchType: "all" | "web" | "videos" =
+    type === "web" || type === "videos" ? type : "all";
+  const startedAt = Date.now();
+
+  try {
+    const result = await performSmartWebAndVideoSearch(safeQuery, lang, searchType);
+    if (!result.answer && result.sources.length === 0 && result.videos.length === 0) {
+      return res.status(502).json({
+        error:
+          lang === "bn"
+            ? "এই সার্চের জন্য কোনো ওয়েবসাইট বা ভিডিও পাওয়া যায়নি। অন্য শব্দ দিয়ে চেষ্টা করুন।"
+            : "No websites or videos found for that query. Try a different search term.",
+      });
+    }
+    res.json({
+      answer: result.answer,
+      sources: result.sources,
+      videos: result.videos,
+      engine: result.engine,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free tool web-search error:", err);
+    res.status(502).json({
+      error: "Live search failed right now. Please try again.",
+    });
+  }
+});
+
+// 2. URL Webpage Reader & Summarizer (gemini-helium + url_context)
+app.post("/api/gemini/tools/url-reader", async (req, res) => {
+  const { url, question, language } = req.body || {};
+  const rawUrl = typeof url === "string" ? url.trim() : "";
+  if (!/^https?:\/\/\S+/i.test(rawUrl)) {
+    return res.status(400).json({ error: "Please enter a valid http:// or https:// website URL." });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({
+      error: "AI API key is not configured on the server. Please check Settings > Secrets.",
+    });
+  }
+
+  const safeQuestion = typeof question === "string" ? question.trim().slice(0, 400) : "";
+  const langHint = language === "bn" ? "Reply clearly in Bengali (Bangla)." : "Reply clearly in English.";
+  const prompt = safeQuestion
+    ? `Using the content at ${rawUrl}, answer this: ${safeQuestion}`
+    : `Read ${rawUrl} and give a clean, concise summary with key bullet points.`;
+
+  const startedAt = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction: `You are a concise webpage reader. Base your answer strictly on the fetched page content. ${langHint}`,
+      input: prompt,
+      tools: [{ type: "url_context" }],
+      store: false,
+    });
+
+    res.json({
+      answer: (interaction.output_text || "").trim(),
+      url: rawUrl,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free tool url-reader error:", err);
+    const status = err?.status === 429 ? 429 : 502;
+    res.status(status).json({
+      error: status === 429 ? "Rate limit reached briefly. Please retry shortly." : "Could not read that URL right now. Please try another link.",
+    });
+  }
+});
+
+// 3. Fast Translate / Summarize / Rewrite / Code / Prompt Writer (gemini-helium)
+app.post("/api/gemini/tools/translate-write", async (req, res) => {
+  const { mode, text, targetLang, tone } = req.body || {};
+  const safeText = typeof text === "string" ? text.trim().slice(0, 6000) : "";
+  if (!safeText) {
+    return res.status(400).json({ error: "Please enter some text first." });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({
+      error: "AI API key is not configured on the server. Please check Settings > Secrets.",
+    });
+  }
+
+  const allowedLangs: Record<string, string> = {
+    bn: "Bengali (Bangla)",
+    en: "English",
+    hi: "Hindi",
+    ar: "Arabic",
+    es: "Spanish",
+    fr: "French",
+    ja: "Japanese",
+    ko: "Korean",
+  };
+  const chosenLang = allowedLangs[String(targetLang || "bn")] || "Bengali (Bangla)";
+  const safeTone = typeof tone === "string" ? tone.trim().slice(0, 40) : "Professional";
+
+  let systemInstruction = "You are a crisp, helpful writing assistant. Output only the requested result.";
+  let userPrompt = safeText;
+
+  switch (String(mode || "translate")) {
+    case "translate":
+      systemInstruction = `You are a fluent native translator. Translate the user text accurately and naturally into ${chosenLang}. Preserve formatting and meaning. Output only the translation.`;
+      break;
+    case "summarize":
+      systemInstruction = `You are a concise summarizer. Summarize the text into clear, scannable bullet points in ${chosenLang}.`;
+      break;
+    case "rewrite":
+      systemInstruction = `You are an expert editor. Rewrite the text in a ${safeTone} tone in ${chosenLang}, fixing grammar and clarity. Output only the polished version.`;
+      break;
+    case "code":
+      systemInstruction = `You are a helpful senior programmer. Solve, write, explain, or debug the coding request concisely and accurately in ${chosenLang} (keep code blocks clean).`;
+      break;
+    case "prompt":
+      systemInstruction = `You are a prompt engineering expert. Expand the user's short idea into a rich, clear, ready-to-copy creative AI prompt (for image, video, or writing tools) with lighting, style, composition, and detail cues. Output in English (plus a brief Bengali summary if target language is Bengali).`;
+      userPrompt = `Idea: ${safeText}\nTarget output language hint: ${chosenLang}`;
+      break;
+    default:
+      break;
+  }
+
+  const startedAt = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction: systemInstruction,
+      input: userPrompt,
+      generation_config: {
+        thinking_level: "minimal",
+      },
+      store: false,
+    });
+
+    res.json({
+      result: (interaction.output_text || "").trim(),
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free tool translate-write error:", err);
+    const status = err?.status === 429 ? 429 : 502;
+    res.status(status).json({
+      error: status === 429 ? "Rate limit reached briefly. Please retry shortly." : "Unable to process text right now. Please try again.",
+    });
+  }
+});
+
+// 4. Free Text-to-Speech Voice Generator (gemini-3.8-flash-lite-tts on v1beta)
+app.post("/api/gemini/tools/tts", async (req, res) => {
+  const { text, voice, language } = req.body || {};
+  const safeText = typeof text === "string" ? text.trim().slice(0, 1500) : "";
+  if (!safeText) {
+    return res.status(400).json({ error: "Please enter text to convert to speech." });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({
+      error: "AI API key is not configured on the server. Please check Settings > Secrets.",
+    });
+  }
+
+  const chosenVoice = ALLOWED_AI_VOICES.has(String(voice || "")) ? String(voice) : "Kore";
+  const speechLang = language === "bn" ? "bn-BD" : "en-US";
+  const startedAt = Date.now();
+
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.8-flash-lite-tts",
+      input: [
+        {
+          type: "text",
+          text: safeText,
+          annotations: [
+            {
+              type: "speech_metadata",
+              style: "Natural, warm, clear, expressive speaker",
+            },
+          ],
+        },
+      ],
+      response_format: { type: "audio" },
+      generation_config: {
+        speech_config: [
+          {
+            language: speechLang,
+            voice: chosenVoice,
+          },
+        ],
+      },
+      store: false,
+    });
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      return res.status(502).json({ error: "No audio was returned for that text. Please try again." });
+    }
+
+    res.json({
+      audioBase64: audio.data,
+      mimeType: audio.mime_type || "audio/wav",
+      voice: chosenVoice,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free tool TTS error:", err);
+    const status = err?.status === 429 ? 429 : 502;
+    res.status(status).json({
+      error: status === 429 ? "Voice quota reached briefly. Please wait a moment and try again." : "Could not generate voice audio right now.",
+    });
+  }
+});
+
+// 5. Free Audio / Voice-to-Text Transcription (gemini-3.5-transcribe on v1beta)
+app.post("/api/gemini/tools/transcribe", async (req, res) => {
+  const { audioBase64, mimeType, language } = req.body || {};
+  const rawBase64 = typeof audioBase64 === "string" ? audioBase64.trim() : "";
+  if (!rawBase64 || rawBase64.length < 16) {
+    return res.status(400).json({ error: "Please upload or record an audio clip first." });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({
+      error: "AI API key is not configured on the server. Please check Settings > Secrets.",
+    });
+  }
+
+  const allowedAudioMimes = new Set([
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mp3",
+    "audio/mpeg",
+    "audio/webm",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/aac",
+    "audio/flac",
+  ]);
+  const baseMime = String(mimeType || "audio/webm").split(";")[0].trim().toLowerCase();
+  const safeMime = allowedAudioMimes.has(baseMime) ? baseMime : "audio/webm";
+  const promptText =
+    language === "bn"
+      ? "Transcribe this audio accurately. Preserve Bengali/English words exactly as spoken."
+      : "Transcribe this audio accurately.";
+
+  const startedAt = Date.now();
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.5-transcribe",
+      input: [
+        {
+          type: "audio",
+          data: rawBase64,
+          mime_type: safeMime,
+        },
+        {
+          type: "text",
+          text: promptText,
+        },
+      ],
+      store: false,
+    });
+
+    const transcript = (interaction.output_text || "").trim();
+    if (!transcript) {
+      return res.status(502).json({ error: "Could not detect clear speech in this audio clip." });
+    }
+
+    res.json({
+      transcript,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    console.error("Free tool transcribe error:", err);
+    const status = err?.status === 429 ? 429 : 502;
+    res.status(status).json({
+      error: status === 429 ? "Transcription quota reached briefly. Please try again shortly." : "Could not transcribe this audio clip right now.",
+    });
   }
 });
 
@@ -2061,6 +3625,9 @@ app.get("/api/webrtc/config", (_req, res) => {
       urls: [
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
+        "stun:stun2.l.google.com:19302",
+        "stun:stun3.l.google.com:19302",
+        "stun:global.stun.twilio.com:3478",
       ],
     },
   ];
@@ -2328,7 +3895,7 @@ app.post("/api/payment-methods/topup", (req, res) => {
 // --- VIDEO SEARCH, FREE WATCH, PRIVATE PERMISSIONS & REAL VIDEO STREAMING ---
 app.get("/api/videos/suggestions", (req, res) => {
   const q = ((req.query.q as string) || "").trim().toLowerCase();
-  const visible = videosStore.filter((v) => v.moderationStatus !== "removed" && v.visibility !== "private");
+  const visible = videosStore.filter((v) => v.moderationStatus === "approved" && v.visibility !== "private");
   const pool = new Set<string>();
   for (const v of visible) {
     if (!q || v.title.toLowerCase().includes(q)) pool.add(v.title);
@@ -2350,7 +3917,9 @@ app.get("/api/videos", (req, res) => {
   const sort = ((req.query.sort as string) || "recent").trim();
   const viewerId = ((req.query.viewerId as string) || "guest-user").trim();
 
-  let list = videosStore.filter((v) => v.moderationStatus !== "removed");
+  let list = videosStore.filter(
+    (v) => v.moderationStatus !== "removed" && (v.moderationStatus !== "pending" || v.creatorId === viewerId)
+  );
 
   // Private videos are hidden unless caller is creator or explicitly authorized viewer
   list = list.filter((v) => {
@@ -2531,7 +4100,7 @@ app.post("/api/videos/upload", upload.single("videoFile"), (req, res) => {
           ? String(thumbnailUrl).trim()
           : "https://images.unsplash.com/photo-1516035069371-29a1b244cc32?w=600",
       safeContent: true,
-      moderationStatus: "approved",
+      moderationStatus: contentPolicyStore.autoApproveContent ? "approved" : "pending",
       views: 0,
       likedBy: [],
       createdAt: new Date().toISOString(),
@@ -3643,16 +5212,14 @@ app.get("/api/messages/:userId?", (req, res) => {
   const myAliases = getUserAliases(userId);
   myAliases.add(userId);
 
+  // Preserve existing DM history permanently even after blocking; POST /api/messages/send blocks new messages
   const userMsgs = messagesStore.filter(
-    (m) =>
-      (myAliases.has(m.senderId) || myAliases.has(m.recipientId)) &&
-      !blocked.has(m.senderId) &&
-      !isMutuallyBlocked(userId, m.senderId)
+    (m) => myAliases.has(m.senderId) || myAliases.has(m.recipientId)
   );
 
-  const accepted = userMsgs.filter((m) => !m.isRequest);
+  const accepted = userMsgs.filter((m) => !m.isRequest || myAliases.has(m.senderId));
   const requests = userMsgs.filter((m) => m.isRequest && myAliases.has(m.recipientId));
-  const unreadCount = accepted.filter((m) => myAliases.has(m.recipientId) && !m.read).length;
+  const unreadCount = accepted.filter((m) => !m.isRequest && myAliases.has(m.recipientId) && !m.read).length;
 
   // Only reveal online status for users whose showOnlineStatus privacy permits it
   const visibleOnlineIds = Array.from(onlineUsers.keys()).filter((id) => {
@@ -3738,7 +5305,7 @@ app.post("/api/messages/upload-media", dmUpload.single("mediaFile"), (req, res) 
 });
 
 app.post("/api/messages/send", (req, res) => {
-  const { senderId, recipientId, text, image, video } = req.body;
+  const { senderId, recipientId, text, image, video, replyTo, forwarded, textStyle } = req.body;
   if (!senderId || !recipientId || (!text && !image && !video)) {
     return res.status(400).json({ error: "Invalid message payload" });
   }
@@ -3761,7 +5328,7 @@ app.post("/api/messages/send", (req, res) => {
 
   let isRequest = false;
   if (recipientPrivacy.messagingPrivacy === "nobody" && !isApproved) {
-    isRequest = true;
+    return res.status(403).json({ error: "This user is not accepting any messages right now." });
   } else if (recipientPrivacy.messagingPrivacy === "friends" && !isFriend && !isApproved) {
     isRequest = true;
   } else if (recipientPrivacy.messagingPrivacy === "subscribers" && !senderSubscribed && !isApproved) {
@@ -3769,9 +5336,23 @@ app.post("/api/messages/send", (req, res) => {
   } else if (recipientPrivacy.messagingPrivacy === "followers" && !recipientFollowsSender && !isFriend && !senderSubscribed && !isApproved) {
     isRequest = true;
   }
+  if (isRequest && recipientPrivacy.allowUnsolicitedRequests === false) {
+    return res.status(403).json({ error: "This user has disabled message requests." });
+  }
+
+  const allowedStyle =
+    textStyle === "bold" || textStyle === "italic" || textStyle === "mono" ? textStyle : "normal";
+  const safeReply =
+    replyTo && typeof replyTo === "object" && replyTo.id
+      ? {
+          id: String(replyTo.id).slice(0, 80),
+          senderName: String(replyTo.senderName || "Friend").slice(0, 80),
+          text: String(replyTo.text || "").slice(0, 160),
+        }
+      : undefined;
 
   const newMsg: Message = {
-    id: `MSG-${Date.now()}`,
+    id: `MSG-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     senderId,
     recipientId,
     text: text || "",
@@ -3780,6 +5361,10 @@ app.post("/api/messages/send", (req, res) => {
     timestamp: new Date().toISOString(),
     read: false,
     isRequest,
+    replyTo: safeReply,
+    reactions: {},
+    forwarded: Boolean(forwarded),
+    textStyle: allowedStyle,
   };
 
   messagesStore.unshift(newMsg);
@@ -3840,12 +5425,121 @@ app.post("/api/messages/mark-read", (req, res) => {
   res.json({ success: true });
 });
 
-app.post("/api/messages/delete-thread", (_req, res) => {
-  return res.status(403).json({
-    success: false,
-    protected: true,
-    error: "Messages are permanently saved and cannot be deleted.",
+app.post("/api/messages/delete", (req, res) => {
+  const { messageId, userId } = req.body || {};
+  const cleanMsgId = String(messageId || "").trim();
+  const cleanUser = String(userId || "").trim();
+  if (!cleanMsgId || !cleanUser) {
+    return res.status(400).json({ error: "messageId and userId required" });
+  }
+  const idx = messagesStore.findIndex((m) => m.id === cleanMsgId);
+  if (idx === -1) return res.status(404).json({ error: "Message not found" });
+  const msg = messagesStore[idx];
+  const myAliases = getUserAliases(cleanUser);
+  myAliases.add(cleanUser);
+  if (!myAliases.has(msg.senderId) && !myAliases.has(msg.recipientId)) {
+    return res.status(403).json({ error: "Only conversation participants can delete this message." });
+  }
+  const senderId = msg.senderId;
+  const recipientId = msg.recipientId;
+  messagesStore.splice(idx, 1);
+  schedulePersist();
+  io.to(senderId).emit("dm-message-deleted", { messageId: cleanMsgId });
+  io.to(recipientId).emit("dm-message-deleted", { messageId: cleanMsgId });
+  res.json({ success: true, messageId: cleanMsgId });
+});
+
+app.post("/api/messages/delete-batch", (req, res) => {
+  const { messageIds, userId } = req.body || {};
+  const cleanUser = String(userId || "").trim();
+  const rawIds = Array.isArray(messageIds) ? messageIds : [];
+  const targetIds = new Set(
+    rawIds.map((id) => String(id || "").trim()).filter(Boolean)
+  );
+  if (!cleanUser || targetIds.size === 0) {
+    return res.status(400).json({ error: "messageIds array and userId required" });
+  }
+
+  const myAliases = getUserAliases(cleanUser);
+  myAliases.add(cleanUser);
+
+  const deletedPairs: Array<{ id: string; senderId: string; recipientId: string }> = [];
+  for (let i = messagesStore.length - 1; i >= 0; i--) {
+    const msg = messagesStore[i];
+    if (!targetIds.has(msg.id)) continue;
+    if (!myAliases.has(msg.senderId) && !myAliases.has(msg.recipientId)) continue;
+    deletedPairs.push({
+      id: msg.id,
+      senderId: msg.senderId,
+      recipientId: msg.recipientId,
+    });
+    messagesStore.splice(i, 1);
+  }
+
+  if (deletedPairs.length > 0) {
+    schedulePersist();
+    for (const item of deletedPairs) {
+      io.to(item.senderId).emit("dm-message-deleted", { messageId: item.id });
+      io.to(item.recipientId).emit("dm-message-deleted", { messageId: item.id });
+    }
+  }
+
+  res.json({
+    success: true,
+    deletedIds: deletedPairs.map((d) => d.id),
+    removedCount: deletedPairs.length,
   });
+});
+
+app.post("/api/messages/react", (req, res) => {
+  const { messageId, userId, emoji } = req.body || {};
+  const cleanMsgId = String(messageId || "").trim();
+  const cleanUser = String(userId || "").trim();
+  const cleanEmoji = String(emoji || "❤️").slice(0, 8);
+  if (!cleanMsgId || !cleanUser) {
+    return res.status(400).json({ error: "messageId and userId required" });
+  }
+  const msg = messagesStore.find((m) => m.id === cleanMsgId);
+  if (!msg) return res.status(404).json({ error: "Message not found" });
+  if (!msg.reactions) msg.reactions = {};
+  if (!msg.reactions[cleanEmoji]) msg.reactions[cleanEmoji] = [];
+  const list = msg.reactions[cleanEmoji];
+  const existing = list.indexOf(cleanUser);
+  if (existing >= 0) list.splice(existing, 1);
+  else list.push(cleanUser);
+  if (list.length === 0) delete msg.reactions[cleanEmoji];
+  schedulePersist();
+  io.to(msg.senderId).emit("dm-reaction-updated", { messageId: msg.id, reactions: msg.reactions });
+  io.to(msg.recipientId).emit("dm-reaction-updated", { messageId: msg.id, reactions: msg.reactions });
+  res.json({ success: true, messageId: msg.id, reactions: msg.reactions });
+});
+
+app.post("/api/messages/delete-thread", (req, res) => {
+  const { userId, partnerId } = req.body || {};
+  const cleanUser = String(userId || "").trim();
+  const cleanPartner = String(partnerId || "").trim();
+  if (!cleanUser || !cleanPartner) {
+    return res.status(400).json({ error: "userId and partnerId required" });
+  }
+  const myAliases = getUserAliases(cleanUser);
+  myAliases.add(cleanUser);
+  const removedIds: string[] = [];
+  for (let i = messagesStore.length - 1; i >= 0; i--) {
+    const m = messagesStore[i];
+    const match =
+      (myAliases.has(m.senderId) && m.recipientId === cleanPartner) ||
+      (m.senderId === cleanPartner && myAliases.has(m.recipientId));
+    if (match) {
+      removedIds.push(m.id);
+      messagesStore.splice(i, 1);
+    }
+  }
+  schedulePersist();
+  for (const id of removedIds) {
+    io.to(cleanUser).emit("dm-message-deleted", { messageId: id });
+    io.to(cleanPartner).emit("dm-message-deleted", { messageId: id });
+  }
+  res.json({ success: true, removedCount: removedIds.length });
 });
 
 // --- SAFETY & MODERATION REPORTS + ACCOUNT SUSPENSION ---
@@ -4070,6 +5764,41 @@ app.post("/api/promotions/preview", (req, res) => {
   res.json({ success: true, promotions: promotionsStore });
 });
 
+// --- SITE 18+ SENSITIVE CONTENT & AUTO-APPROVE POLICY ---
+app.get("/api/settings/content-policy", (_req, res) => {
+  res.json({
+    autoApproveContent: contentPolicyStore.autoApproveContent,
+    allowSensitiveContent: contentPolicyStore.allowSensitiveContent,
+    requireAgeWarning: contentPolicyStore.requireAgeWarning,
+    severeHarmProtection: true,
+    updatedAt: contentPolicyStore.updatedAt,
+  });
+});
+
+app.post("/api/settings/content-policy", (req, res) => {
+  const { autoApproveContent, allowSensitiveContent, requireAgeWarning } = req.body || {};
+  if (typeof autoApproveContent === "boolean") {
+    contentPolicyStore.autoApproveContent = autoApproveContent;
+  }
+  if (typeof allowSensitiveContent === "boolean") {
+    contentPolicyStore.allowSensitiveContent = allowSensitiveContent;
+  }
+  if (typeof requireAgeWarning === "boolean") {
+    contentPolicyStore.requireAgeWarning = requireAgeWarning;
+  }
+  contentPolicyStore.updatedAt = new Date().toISOString();
+  schedulePersist();
+  const payload = {
+    autoApproveContent: contentPolicyStore.autoApproveContent,
+    allowSensitiveContent: contentPolicyStore.allowSensitiveContent,
+    requireAgeWarning: contentPolicyStore.requireAgeWarning,
+    severeHarmProtection: true,
+    updatedAt: contentPolicyStore.updatedAt,
+  };
+  io.emit("content-policy-updated", payload);
+  res.json({ success: true, ...payload });
+});
+
 app.post("/api/promotions/banner", (req, res) => {
   const { enabled, sponsorLabel, title, subtitle, imageUrl, ctaLabel, ctaTab, accentTheme } = req.body || {};
   const mod = moderateText(`${sponsorLabel || ""} ${title || ""} ${subtitle || ""} ${ctaLabel || ""}`);
@@ -4234,7 +5963,8 @@ app.get("/api/community/feed", (req, res) => {
 
   const filtered = globalMessagesStore.filter((m) => {
     if (m.deleted) return false;
-    if (viewerId && (isMutuallyBlocked(viewerId, m.authorUid) || isMutedByViewer(viewerId, m.authorUid))) {
+    // Preserve existing chat messages even if author is blocked; only honor explicit mute
+    if (viewerId && isMutedByViewer(viewerId, m.authorUid)) {
       return false;
     }
     const susp = isAccountSuspended(m.authorUid);
@@ -4266,7 +5996,7 @@ app.get("/api/community/feed", (req, res) => {
           !r.deleted &&
           r.parentType === "global" &&
           r.parentMessageId === msg.id &&
-          (!viewerId || (!isMutuallyBlocked(viewerId, r.authorUid) && !isMutedByViewer(viewerId, r.authorUid)))
+          (!viewerId || !isMutedByViewer(viewerId, r.authorUid))
       )
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
   }
@@ -4293,6 +6023,8 @@ app.post("/api/community/feed", (req, res) => {
     imageUrl,
     videoUrl,
     language,
+    forwarded,
+    textStyle,
   } = req.body || {};
 
   const cleanAuthor = String(authorUid || "").trim();
@@ -4363,14 +6095,15 @@ app.post("/api/community/feed", (req, res) => {
     reactions: {},
     replyCount: 0,
     deleted: false,
+    ...(forwarded ? { forwarded: true } : {}),
+    ...(textStyle && ["normal", "bold", "italic", "mono"].includes(String(textStyle))
+      ? { textStyle: String(textStyle) as "normal" | "bold" | "italic" | "mono" }
+      : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
   };
 
   globalMessagesStore.unshift(msg);
-  if (globalMessagesStore.length > 2500) {
-    globalMessagesStore.length = 2500;
-  }
   processedClientMsgIds.set(`feed:${cleanAuthor}:${cleanClientId}`, msg.id);
   schedulePersist();
   io.emit("global-feed-message", msg);
@@ -4408,7 +6141,6 @@ app.post("/api/community/feed/:messageId/react", (req, res) => {
     const idx = target.likedBy.indexOf(cleanUser);
     if (idx >= 0) target.likedBy.splice(idx, 1);
     else target.likedBy.push(cleanUser);
-    target.likesCount = target.likedBy.length;
   } else {
     if (!target.reactions[cleanEmoji]) target.reactions[cleanEmoji] = [];
     const list = target.reactions[cleanEmoji];
@@ -4416,10 +6148,10 @@ app.post("/api/community/feed/:messageId/react", (req, res) => {
     if (idx >= 0) list.splice(idx, 1);
     else list.push(cleanUser);
     if (list.length === 0) delete target.reactions[cleanEmoji];
-    const uniqueReactors = new Set<string>(target.likedBy);
-    Object.values(target.reactions).forEach((arr) => arr.forEach((u) => uniqueReactors.add(u)));
-    target.likesCount = uniqueReactors.size;
   }
+  const uniqueReactors = new Set<string>(target.likedBy);
+  Object.values(target.reactions).forEach((arr) => arr.forEach((u) => uniqueReactors.add(u)));
+  target.likesCount = uniqueReactors.size;
   target.updatedAt = new Date().toISOString();
 
   if (target.authorUid !== cleanUser) {
@@ -4443,13 +6175,40 @@ app.post("/api/community/feed/:messageId/react", (req, res) => {
 
 app.delete("/api/community/feed/:messageId", (req, res) => {
   const messageId = String(req.params.messageId || "");
-  const target = globalMessagesStore.find((m) => m.id === messageId);
+  const userId = String(req.query.userId || req.body?.userId || "").trim();
+  const target = globalMessagesStore.find((m) => m.id === messageId && !m.deleted);
   if (!target) return res.status(404).json({ error: "Message not found" });
-  return res.status(403).json({
-    success: false,
-    protected: true,
-    error: "Messages are permanently saved and cannot be deleted.",
-  });
+  if (userId) {
+    const aliases = getUserAliases(userId);
+    aliases.add(userId);
+    if (!aliases.has(target.authorUid) && !aliases.has(target.authorProfileId)) {
+      return res.status(403).json({ error: "You can only delete your own messages for everyone." });
+    }
+  }
+  target.deleted = true;
+  target.updatedAt = new Date().toISOString();
+  schedulePersist();
+  io.emit("global-feed-deleted", { messageId: target.id });
+  res.json({ success: true, messageId: target.id });
+});
+
+app.post("/api/community/feed/:messageId/delete", (req, res) => {
+  const messageId = String(req.params.messageId || "");
+  const userId = String(req.body?.userId || "").trim();
+  const target = globalMessagesStore.find((m) => m.id === messageId && !m.deleted);
+  if (!target) return res.status(404).json({ error: "Message not found" });
+  if (userId) {
+    const aliases = getUserAliases(userId);
+    aliases.add(userId);
+    if (!aliases.has(target.authorUid) && !aliases.has(target.authorProfileId)) {
+      return res.status(403).json({ error: "You can only delete your own messages for everyone." });
+    }
+  }
+  target.deleted = true;
+  target.updatedAt = new Date().toISOString();
+  schedulePersist();
+  io.emit("global-feed-deleted", { messageId: target.id });
+  res.json({ success: true, messageId: target.id });
 });
 
 app.get("/api/community/replies/:parentMessageId", (req, res) => {
@@ -4471,6 +6230,8 @@ app.post("/api/community/replies", (req, res) => {
     clientMsgId,
     parentType,
     parentMessageId,
+    parentReplyId,
+    replyToReplyAuthor,
     groupId,
     authorUid,
     authorProfileId,
@@ -4510,7 +6271,9 @@ app.post("/api/community/replies", (req, res) => {
 
   if (cleanType === "group") {
     const resolvedGroupId = String(groupId || ("groupId" in parentMsg ? parentMsg.groupId : "")).trim();
-    const member = groupMembersStore.find((m) => m.groupId === resolvedGroupId && m.uid === cleanAuthor);
+    const authorAliases = getUserAliases(cleanAuthor);
+    authorAliases.add(cleanAuthor);
+    const member = groupMembersStore.find((m) => m.groupId === resolvedGroupId && (m.uid === cleanAuthor || authorAliases.has(m.uid)));
     if (!member) return res.status(403).json({ error: "Only group members can reply inside this group." });
     if (member.muted) return res.status(403).json({ error: "You are muted in this group." });
   }
@@ -4531,14 +6294,28 @@ app.post("/api/community/replies", (req, res) => {
   const mod = moderateText(cleanText);
   if (!mod.ok) return res.status(400).json({ error: mod.reason });
 
+  const cleanParentReplyId = parentReplyId
+    ? String(parentReplyId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)
+    : "";
+  const cleanReplyToAuthor = replyToReplyAuthor
+    ? String(replyToReplyAuthor).trim().slice(0, 100)
+    : "";
+  const targetReplyRecord = cleanParentReplyId
+    ? messageRepliesStore.find((r) => r.id === cleanParentReplyId && !r.deleted)
+    : undefined;
+
   const nowIso = new Date().toISOString();
   const reply: CommunityMessageReplyRecord = {
     id: cleanClientId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || `REP-${Date.now()}`,
     clientMsgId: cleanClientId.slice(0, 64),
     parentType: cleanType,
     parentMessageId: cleanParentId,
+    ...(cleanParentReplyId ? { parentReplyId: cleanParentReplyId } : {}),
+    ...(cleanReplyToAuthor ? { replyToReplyAuthor: cleanReplyToAuthor } : targetReplyRecord ? { replyToReplyAuthor: targetReplyRecord.authorName } : {}),
     ...(groupId ? { groupId: String(groupId).slice(0, 64) } : {}),
-    replyPreview: `${parentMsg.authorName}: ${parentMsg.text.slice(0, 90)}`,
+    replyPreview: targetReplyRecord
+      ? `${targetReplyRecord.authorName}: ${targetReplyRecord.text.slice(0, 90)}`
+      : `${parentMsg.authorName}: ${parentMsg.text.slice(0, 90)}`,
     authorUid: cleanAuthor.slice(0, 128),
     authorProfileId:
       authorProfileId && /^ORI-[0-9]{6,12}$/.test(String(authorProfileId))
@@ -4564,18 +6341,23 @@ app.post("/api/community/replies", (req, res) => {
   parentMsg.updatedAt = nowIso;
   processedClientMsgIds.set(`reply:${cleanAuthor}:${cleanClientId}`, reply.id);
 
-  createCommunityNotification({
-    recipientUid: parentMsg.authorUid,
-    actorUid: cleanAuthor,
-    actorName: reply.authorName,
-    actorProfileId: reply.authorProfileId,
-    actorAvatar: reply.authorAvatar,
-    type: "reply",
-    title: `${reply.authorName} replied to your message`,
-    body: cleanText.slice(0, 140) || "Sent an image reply",
-    targetId: parentMsg.id,
-    groupId: reply.groupId,
-  });
+  const notifyRecipientUid = targetReplyRecord ? targetReplyRecord.authorUid : parentMsg.authorUid;
+  if (notifyRecipientUid !== cleanAuthor) {
+    createCommunityNotification({
+      recipientUid: notifyRecipientUid,
+      actorUid: cleanAuthor,
+      actorName: reply.authorName,
+      actorProfileId: reply.authorProfileId,
+      actorAvatar: reply.authorAvatar,
+      type: "reply",
+      title: targetReplyRecord
+        ? `${reply.authorName} replied to your comment`
+        : `${reply.authorName} replied to your message`,
+      body: cleanText.slice(0, 140) || "Sent an image reply",
+      targetId: parentMsg.id,
+      groupId: reply.groupId,
+    });
+  }
 
   schedulePersist();
   io.emit("community-reply-added", { reply, parentReplyCount: parentMsg.replyCount });
@@ -4906,7 +6688,9 @@ app.post("/api/community/groups/:groupId/messages", (req, res) => {
   if (!group) return res.status(404).json({ error: "Group not found." });
   if (!cleanAuthor || cleanAuthor === "guest-user") return res.status(401).json({ error: "Sign in required." });
 
-  const member = groupMembersStore.find((m) => m.groupId === groupId && m.uid === cleanAuthor);
+  const authorAliases = getUserAliases(cleanAuthor);
+  authorAliases.add(cleanAuthor);
+  const member = groupMembersStore.find((m) => m.groupId === groupId && (m.uid === cleanAuthor || authorAliases.has(m.uid)));
   if (!member) return res.status(403).json({ error: "Join this group before posting messages." });
   if (member.muted) return res.status(403).json({ error: "You have been muted by a group administrator." });
   if (!cleanText && !imageUrl) return res.status(400).json({ error: "Message text or image required." });
@@ -4981,6 +6765,46 @@ app.post("/api/community/groups/:groupId/messages", (req, res) => {
   io.to(`group:${groupId}`).emit("group-message-received", msg);
   res.json({ success: true, message: msg });
 });
+
+function handleDeleteGroupMessage(req: express.Request, res: express.Response) {
+  const groupId = String(req.params.groupId || "").trim();
+  const messageId = String(req.params.messageId || "").trim();
+  const cleanActor = String(req.query.userId || req.body?.userId || "").trim();
+
+  if (!cleanActor || cleanActor === "guest-user") {
+    return res.status(401).json({ error: "Sign in required." });
+  }
+
+  const group = globalGroupsStore.find((g) => g.id === groupId);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+
+  const target = groupMessagesStore.find((m) => m.id === messageId && m.groupId === groupId && !m.deleted);
+  if (!target) return res.status(404).json({ error: "Group post not found." });
+
+  const actorAliases = getUserAliases(cleanActor);
+  actorAliases.add(cleanActor);
+  const isOwner =
+    actorAliases.has(group.createdByUid) ||
+    actorAliases.has(group.createdByProfileId);
+  const isGroupAdminMember = groupMembersStore.some(
+    (m) => m.groupId === groupId && (m.uid === cleanActor || actorAliases.has(m.uid)) && m.role === "admin"
+  );
+
+  if (!isOwner && !isGroupAdminMember) {
+    return res.status(403).json({
+      error: "Only the group owner or group admin can delete posts in this group.",
+    });
+  }
+
+  target.deleted = true;
+  target.updatedAt = new Date().toISOString();
+  schedulePersist();
+  io.emit("group-message-deleted", { groupId, messageId: target.id });
+  return res.json({ success: true, groupId, messageId: target.id });
+}
+
+app.delete("/api/community/groups/:groupId/messages/:messageId", handleDeleteGroupMessage);
+app.post("/api/community/groups/:groupId/messages/:messageId/delete", handleDeleteGroupMessage);
 
 app.get("/api/community/notifications/:userId", (req, res) => {
   const userId = String(req.params.userId || "").trim();
@@ -5130,6 +6954,8 @@ interface WaitingUser {
   profileId?: string;
   name: string;
   gender: string;
+  userGender?: string;
+  preferredGender?: string;
   country: string;
   targetGender: string;
   targetCountry: string;
@@ -5151,6 +6977,7 @@ const socketSessionMap = new Map<string, string>(); // socketId -> sessionId
 const pendingMatches = new Map<string, PendingMatchContext>(); // sessionId -> context
 const blockedUsers = new Map<string, Set<string>>();
 const aiLiveSessions = new Map<string, any>();
+const helpVoiceSessions = new Map<string, any>();
 const recentlySkippedPairs = new Map<string, Map<string, number>>();
 const SKIP_MEMORY_MS = 60_000;
 
@@ -5252,20 +7079,87 @@ io.on("connection", (socket) => {
     peakConcurrentUsers = activeSocketConnections;
   }
   let joinedUserId: string | null = null;
+  const joinedUserAliases = new Set<string>();
   const joinedStreams = new Set<string>();
 
+  const handleJoinAliases = (input: unknown) => {
+    const rawList: string[] = [];
+    if (typeof input === "string") {
+      rawList.push(input);
+    } else if (Array.isArray(input)) {
+      for (const item of input) {
+        if (typeof item === "string") rawList.push(item);
+      }
+    } else if (input && typeof input === "object" && Array.isArray((input as { userIds?: unknown }).userIds)) {
+      for (const item of (input as { userIds: unknown[] }).userIds) {
+        if (typeof item === "string") rawList.push(item);
+      }
+    }
+    let changed = false;
+    for (const raw of rawList) {
+      const alias = raw.trim();
+      if (!alias) continue;
+      if (!joinedUserId) joinedUserId = alias;
+      socket.join(alias);
+      socket.join(alias.toLowerCase());
+      registerSocketAlias(socket.id, alias, joinedUserAliases);
+      changed = true;
+    }
+    if (changed) {
+      schedulePresenceBroadcast();
+      // Deliver any currently ringing direct calls targeted at this newly joined user
+      const aliasSetLower = new Set<string>(Array.from(joinedUserAliases).map((a) => a.toLowerCase()));
+      for (const call of activeDirectCalls.values()) {
+        if (call.status !== "ringing") continue;
+        if (call.callerSocketId === socket.id) continue;
+        if (call.notifiedCalleeSockets.includes(socket.id)) continue;
+        if (isSocketInActiveDirectCall(socket.id) || activePairs.has(socket.id)) continue;
+        const targetsLower = [call.calleeId, call.calleeProfileId]
+          .map((t) => String(t || "").trim().toLowerCase())
+          .filter(Boolean);
+        if (targetsLower.some((t) => aliasSetLower.has(t))) {
+          call.notifiedCalleeSockets.push(socket.id);
+          io.to(socket.id).emit("incoming-direct-call", {
+            callId: call.callId,
+            fromUserId: call.callerId,
+            fromProfileId: call.callerProfileId || "",
+            fromName: call.callerName,
+            fromAvatar: call.callerAvatar || "",
+            callerSocketId: call.callerSocketId,
+            callType: call.callType,
+            ringtoneUrl: call.ringtoneUrl || "",
+            ringtoneTitle: call.ringtoneTitle || "",
+            ringtoneArtist: call.ringtoneArtist || "",
+            ringtoneClipStart: call.ringtoneClipStart,
+            ringtoneClipEnd: call.ringtoneClipEnd,
+            timestamp: call.createdAt,
+          });
+        }
+      }
+    }
+  };
+
   socket.on("join-room", (userId) => {
-    if (!userId) return;
-    joinedUserId = String(userId);
-    socket.join(joinedUserId);
-    if (!onlineUsers.has(joinedUserId)) {
-      onlineUsers.set(joinedUserId, new Set());
+    handleJoinAliases(userId);
+  });
+
+  socket.on("join-user-rooms", (payload) => {
+    handleJoinAliases(payload);
+  });
+
+  socket.on("chat-typing", (payload: { room?: string; recipientId?: string; senderName?: string; typing?: boolean }) => {
+    const senderName = String(payload?.senderName || "Someone").trim().slice(0, 50);
+    const typing = Boolean(payload?.typing);
+    if (payload?.room === "global") {
+      socket.broadcast.emit("chat-typing", { room: "global", senderName, typing });
+    } else if (payload?.recipientId) {
+      io.to(String(payload.recipientId)).emit("chat-typing", {
+        room: "dm",
+        senderId: socket.id,
+        senderName,
+        typing,
+      });
     }
-    onlineUsers.get(joinedUserId)!.add(socket.id);
-    if (onlineUsers.size > peakConcurrentUsers) {
-      peakConcurrentUsers = onlineUsers.size;
-    }
-    schedulePresenceBroadcast();
   });
 
   socket.on("join-community-group", ({ groupId }) => {
@@ -5305,13 +7199,312 @@ io.on("connection", (socket) => {
     socket.to(roomKey).emit("multiplayer-peer-state", { userId, isMuted, isCameraOff, isHandRaised });
   });
 
-  socket.on("direct-call-invite", ({ fromUserId, fromName, toUserId, callType }) => {
-    if (!toUserId) return;
-    io.to(toUserId).emit("incoming-direct-call", {
+  socket.on("direct-call-invite", (payload) => {
+    const callId = String(payload?.callId || `CALL-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).trim();
+    const fromUserId = String(payload?.fromUserId || joinedUserId || "").trim();
+    const fromProfileId = String(payload?.fromProfileId || "").trim();
+    const fromName = String(payload?.fromName || "OrioLiveCall User").trim().slice(0, 80);
+    const fromAvatar = String(payload?.fromAvatar || "").trim();
+    const toUserId = String(payload?.toUserId || "").trim();
+    const toProfileId = String(payload?.toProfileId || "").trim();
+    const callType: "video" | "audio" = payload?.callType === "audio" ? "audio" : "video";
+    const rawRingtoneUrl = typeof payload?.ringtoneUrl === "string" ? payload.ringtoneUrl.trim() : "";
+    const ringtoneUrl =
+      (/^https?:\/\//i.test(rawRingtoneUrl) && rawRingtoneUrl.length <= 2000) ||
+      (/^data:audio\//i.test(rawRingtoneUrl) && rawRingtoneUrl.length <= 250000)
+        ? rawRingtoneUrl
+        : "";
+    const ringtoneTitle = ringtoneUrl
+      ? String(payload?.ringtoneTitle || "").trim().slice(0, 120)
+      : "";
+    const ringtoneArtist = ringtoneUrl
+      ? String(payload?.ringtoneArtist || "").trim().slice(0, 80)
+      : "";
+    const rawClipStart = Number(payload?.ringtoneClipStart);
+    const rawClipEnd = Number(payload?.ringtoneClipEnd);
+    const ringtoneClipStart =
+      ringtoneUrl && Number.isFinite(rawClipStart) && rawClipStart >= 0 ? rawClipStart : undefined;
+    const ringtoneClipEnd =
+      ringtoneClipStart !== undefined && Number.isFinite(rawClipEnd) && rawClipEnd > ringtoneClipStart
+        ? rawClipEnd
+        : undefined;
+
+    if (!toUserId && !toProfileId) {
+      socket.emit("direct-call-unavailable", {
+        callId,
+        reason: "invalid_target",
+        message: "Valid user ID or Profile ID is required.",
+      });
+      return;
+    }
+
+    // Cancel any stale outgoing ringing call from this same socket
+    for (const [existingId, existing] of Array.from(activeDirectCalls.entries())) {
+      if (existing.callerSocketId === socket.id && existing.status === "ringing") {
+        clearDirectCallTimer(existing);
+        finalizeDirectCallRecord(existing, "cancelled");
+        for (const sid of existing.notifiedCalleeSockets) {
+          io.to(sid).emit("direct-call-ended", { callId: existingId, reason: "cancelled" });
+        }
+        activeDirectCalls.delete(existingId);
+      }
+    }
+
+    const candidateSockets = findLiveSocketsForTargets([toUserId, toProfileId], socket.id);
+    let availableSockets: string[] = [];
+    if (candidateSockets.length > 0) {
+      availableSockets = candidateSockets.filter(
+        (sid) => !isSocketInActiveDirectCall(sid) && !activePairs.has(sid)
+      );
+      if (availableSockets.length === 0) {
+        recordCallLogMessage({
+          callId,
+          callerId: fromUserId,
+          callerProfileId: fromProfileId || undefined,
+          callerName: fromName,
+          calleeId: toUserId || toProfileId,
+          calleeProfileId: toProfileId || undefined,
+          callType,
+          status: "busy",
+          socketIds: [socket.id, ...candidateSockets],
+        });
+        socket.emit("direct-call-unavailable", {
+          callId,
+          reason: "busy",
+          message: "User is currently on another call.",
+        });
+        return;
+      }
+    }
+
+    const callRecord: ActiveDirectCall = {
+      callId,
+      callerId: fromUserId,
+      callerProfileId: fromProfileId || undefined,
+      callerName: fromName,
+      callerAvatar: fromAvatar || undefined,
+      callerSocketId: socket.id,
+      calleeId: toUserId || toProfileId,
+      calleeProfileId: toProfileId || undefined,
+      calleeSocketId: null,
+      notifiedCalleeSockets: availableSockets,
+      callType,
+      ringtoneUrl: ringtoneUrl || undefined,
+      ringtoneTitle: ringtoneTitle || undefined,
+      ringtoneArtist: ringtoneArtist || undefined,
+      ringtoneClipStart,
+      ringtoneClipEnd,
+      status: "ringing",
+      createdAt: new Date().toISOString(),
+    };
+
+    callRecord.timeoutTimer = setTimeout(() => {
+      const current = activeDirectCalls.get(callId);
+      if (!current || current.status !== "ringing") return;
+      finalizeDirectCallRecord(current, "missed");
+      for (const sid of current.notifiedCalleeSockets) {
+        io.to(sid).emit("direct-call-ended", { callId, reason: "timeout" });
+      }
+      io.to(current.callerSocketId).emit("direct-call-unavailable", {
+        callId,
+        reason: "no_answer",
+        message: "No answer. Please try again later.",
+      });
+      activeDirectCalls.delete(callId);
+    }, DIRECT_CALL_RING_TIMEOUT_MS);
+
+    activeDirectCalls.set(callId, callRecord);
+
+    const incomingPayload = {
+      callId,
       fromUserId,
+      fromProfileId,
       fromName,
-      callType: callType || "video",
+      fromAvatar,
+      callerSocketId: socket.id,
+      callType,
+      ringtoneUrl,
+      ringtoneTitle,
+      ringtoneArtist,
+      ringtoneClipStart,
+      ringtoneClipEnd,
+      timestamp: callRecord.createdAt,
+    };
+
+    for (const sid of availableSockets) {
+      io.to(sid).emit("incoming-direct-call", incomingPayload);
+    }
+
+    socket.emit("direct-call-ringing", {
+      callId,
+      callType,
+      notifiedCount: availableSockets.length,
+      timestamp: callRecord.createdAt,
+    });
+  });
+
+  socket.on("direct-call-accept", (payload) => {
+    const callId = String(payload?.callId || "").trim();
+    const call = activeDirectCalls.get(callId);
+    if (!call || call.status !== "ringing") {
+      socket.emit("direct-call-ended", { callId, reason: "expired" });
+      return;
+    }
+    if (!call.notifiedCalleeSockets.includes(socket.id)) return;
+    if (!io.sockets.sockets.has(call.callerSocketId)) {
+      clearDirectCallTimer(call);
+      finalizeDirectCallRecord(call, "cancelled");
+      activeDirectCalls.delete(callId);
+      socket.emit("direct-call-ended", { callId, reason: "caller_offline" });
+      return;
+    }
+
+    clearDirectCallTimer(call);
+    call.status = "accepted";
+    call.acceptedAt = new Date().toISOString();
+    call.calleeSocketId = socket.id;
+
+    // Stop ringing on callee's other browser tabs
+    for (const otherSid of call.notifiedCalleeSockets) {
+      if (otherSid !== socket.id) {
+        io.to(otherSid).emit("direct-call-ended", { callId, reason: "answered_elsewhere" });
+      }
+    }
+
+    io.to(call.callerSocketId).emit("direct-call-accepted", {
+      callId,
+      calleeSocketId: socket.id,
+      calleeName: String(payload?.calleeName || "").trim() || undefined,
+      calleeProfileId: String(payload?.calleeProfileId || "").trim() || undefined,
+      calleeAvatar: String(payload?.calleeAvatar || "").trim() || undefined,
+    });
+
+    socket.emit("direct-call-accepted-ack", {
+      callId,
+      callerSocketId: call.callerSocketId,
+    });
+  });
+
+  socket.on("direct-call-decline", (payload) => {
+    const callId = String(payload?.callId || "").trim();
+    const reason = String(payload?.reason || "declined").trim();
+    const call = activeDirectCalls.get(callId);
+    if (!call) return;
+    if (
+      call.callerSocketId !== socket.id &&
+      call.calleeSocketId !== socket.id &&
+      !call.notifiedCalleeSockets.includes(socket.id)
+    ) {
+      return;
+    }
+
+    if (reason === "busy" && call.status === "ringing" && call.notifiedCalleeSockets.length > 1) {
+      call.notifiedCalleeSockets = call.notifiedCalleeSockets.filter((sid) => sid !== socket.id);
+      return;
+    }
+
+    clearDirectCallTimer(call);
+    finalizeDirectCallRecord(
+      call,
+      call.status === "accepted"
+        ? "answered"
+        : call.callerSocketId === socket.id
+          ? "cancelled"
+          : reason === "busy"
+            ? "busy"
+            : "declined"
+    );
+    for (const sid of call.notifiedCalleeSockets) {
+      if (sid !== socket.id) {
+        io.to(sid).emit("direct-call-ended", { callId, reason });
+      }
+    }
+    if (call.callerSocketId !== socket.id) {
+      io.to(call.callerSocketId).emit("direct-call-declined", {
+        callId,
+        reason,
+      });
+    }
+    activeDirectCalls.delete(callId);
+  });
+
+  socket.on("direct-call-end", (payload) => {
+    const callId = String(payload?.callId || "").trim();
+    if (callId) {
+      const call = activeDirectCalls.get(callId);
+      if (!call) return;
+      if (
+        call.callerSocketId !== socket.id &&
+        call.calleeSocketId !== socket.id &&
+        !call.notifiedCalleeSockets.includes(socket.id)
+      ) {
+        return;
+      }
+      clearDirectCallTimer(call);
+      finalizeDirectCallRecord(
+        call,
+        call.status === "accepted"
+          ? "answered"
+          : call.callerSocketId === socket.id
+            ? "cancelled"
+            : "missed"
+      );
+      const targets = new Set<string>([call.callerSocketId, ...call.notifiedCalleeSockets]);
+      if (call.calleeSocketId) targets.add(call.calleeSocketId);
+      targets.delete(socket.id);
+      for (const sid of targets) {
+        io.to(sid).emit("direct-call-ended", { callId, reason: "ended" });
+      }
+      activeDirectCalls.delete(callId);
+      return;
+    }
+    endDirectCallsForSocket(socket.id, "ended");
+  });
+
+  const getDirectCallPeerSocket = (callId: string, senderSocketId: string): string | null => {
+    const call = activeDirectCalls.get(callId);
+    if (!call || call.status !== "accepted" || !call.calleeSocketId) return null;
+    if (call.callerSocketId === senderSocketId) return call.calleeSocketId;
+    if (call.calleeSocketId === senderSocketId) return call.callerSocketId;
+    return null;
+  };
+
+  socket.on("direct-webrtc-offer", ({ callId, offer }) => {
+    const peerSid = getDirectCallPeerSocket(String(callId || ""), socket.id);
+    if (!peerSid || !offer) return;
+    io.to(peerSid).emit("direct-webrtc-offer", { callId, sender: socket.id, offer });
+  });
+
+  socket.on("direct-webrtc-answer", ({ callId, answer }) => {
+    const peerSid = getDirectCallPeerSocket(String(callId || ""), socket.id);
+    if (!peerSid || !answer) return;
+    io.to(peerSid).emit("direct-webrtc-answer", { callId, sender: socket.id, answer });
+  });
+
+  socket.on("direct-webrtc-ice-candidate", ({ callId, candidate }) => {
+    const peerSid = getDirectCallPeerSocket(String(callId || ""), socket.id);
+    if (!peerSid || !candidate) return;
+    io.to(peerSid).emit("direct-webrtc-ice-candidate", { callId, sender: socket.id, candidate });
+  });
+
+  socket.on("direct-call-chat", ({ callId, sender, text }) => {
+    const peerSid = getDirectCallPeerSocket(String(callId || ""), socket.id);
+    const cleanText = String(text || "").trim().slice(0, 600);
+    if (!peerSid || !cleanText) return;
+    io.to(peerSid).emit("direct-call-chat", {
+      callId,
+      sender: String(sender || "Partner").slice(0, 60),
+      text: cleanText,
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  socket.on("direct-call-reaction", ({ callId, reaction }) => {
+    const peerSid = getDirectCallPeerSocket(String(callId || ""), socket.id);
+    if (!peerSid) return;
+    io.to(peerSid).emit("direct-call-reaction", {
+      callId,
+      reaction: String(reaction || "heart").slice(0, 20),
     });
   });
 
@@ -5485,6 +7678,355 @@ io.on("connection", (socket) => {
     }
   });
 
+  // --- ORIOAIHELP: REAL-TIME MULTILINGUAL VOICE ASSISTANT WITH SAFE WEBSITE ACTIONS ---
+  const HELP_VOICE_PAGE_LABELS: Record<string, { en: string; bn: string; tab: string; subMode?: string }> = {
+    home: { en: "Home", bn: "হোম পেজ", tab: "home" },
+    audio_call: { en: "Audio Call", bn: "অডিও কল", tab: "chat", subMode: "audio" },
+    video_call: { en: "Video Call", bn: "ভিডিও কল", tab: "chat", subMode: "video" },
+    chat: { en: "Video Call", bn: "ভিডিও কল", tab: "chat", subMode: "video" },
+    messages: { en: "Messages", bn: "মেসেজ", tab: "messages" },
+    call_logs: { en: "Call Logs", bn: "কল হিস্টোরি", tab: "messages", subMode: "call_logs" },
+    ringtone_picker: { en: "Ringtone Picker", bn: "রিংটোন পিকার", tab: "settings", subMode: "ringtone_picker" },
+    friends: { en: "Global Friends", bn: "গ্লোবাল ফ্রেন্ডস", tab: "friends" },
+    videos: { en: "Videos", bn: "ভিডিও", tab: "videos" },
+    shorts: { en: "Shorts", bn: "শর্টস", tab: "shorts" },
+    live: { en: "Live Rooms", bn: "লাইভ রুম", tab: "live" },
+    creators: { en: "Creators", bn: "ক্রিয়েটরস", tab: "creators" },
+    community: { en: "Community", bn: "কমিউনিটি", tab: "community" },
+    profile: { en: "Profile", bn: "প্রোফাইল", tab: "profile" },
+    notifications: { en: "Notifications", bn: "নোটিফিকেশন", tab: "notifications" },
+    settings: { en: "Settings", bn: "সেটিংস", tab: "settings" },
+    "privacy-policy": { en: "Privacy Policy", bn: "প্রাইভেসি পলিসি", tab: "privacy-policy" },
+    privacy: { en: "Privacy Policy", bn: "প্রাইভেসি পলিসি", tab: "privacy-policy" },
+    guidelines: { en: "Safety Guidelines", bn: "সেফটি গাইডলাইন", tab: "guidelines" },
+    terms: { en: "Terms & IP Notice", bn: "শর্তাবলী", tab: "terms" },
+    multiplayer: { en: "Multiplayer Room", bn: "মাল্টিপ্লেয়ার রুম", tab: "multiplayer" },
+    admin: { en: "Admin Panel", bn: "অ্যাডমিন প্যানেল", tab: "admin" },
+  };
+
+  socket.on("help-voice-start", async ({ language, voiceName, userName, userProfileId }: any) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        socket.emit("help-voice-error", {
+          message: "GEMINI_API_KEY is not configured on the server. Please check Settings > Secrets.",
+        });
+        return;
+      }
+
+      const existing = helpVoiceSessions.get(socket.id);
+      if (existing) {
+        try { existing.close(); } catch {}
+        helpVoiceSessions.delete(socket.id);
+      }
+
+      const uiLang: "en" | "bn" = language === "bn" ? "bn" : "en";
+      const requestedVoice = ALLOWED_AI_VOICES.has(String(voiceName)) ? String(voiceName) : "Kore";
+      const safeName = String(userName || "Friend").trim().slice(0, 60);
+      const safeProfileId = String(userProfileId || "ORI-USER").trim().slice(0, 32);
+
+      const liveFunctionDeclarations: FunctionDeclaration[] = [
+        {
+          name: "navigateToPage",
+          description:
+            "Navigates inside OrioLiveCall to Home, Audio Call, Video Call, Messages, Call Logs, Ringtone Picker, Privacy/Guidelines, Settings, Friends, or Profile.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              tab: {
+                type: Type.STRING,
+                description:
+                  "One of: home, audio_call, video_call, messages, call_logs, ringtone_picker, privacy-policy, guidelines, terms, friends, settings, profile, notifications, multiplayer",
+              },
+            },
+            required: ["tab"],
+          },
+        },
+        {
+          name: "performWebsiteAction",
+          description:
+            "Performs safe UI controls inside OrioLiveCall: toggling theme/light/dark mode, muting/unmuting mic, toggling camera on/off, opening the multi-select bar in messages/call logs, opening ringtone picker, or filling search/settings fields. NEVER triggers ads.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              action: {
+                type: Type.STRING,
+                description:
+                  "One of: toggle_theme, set_light_mode, set_dark_mode, toggle_mute, mute_mic, unmute_mic, toggle_camera, camera_on, camera_off, open_multi_select, open_ringtone_picker, fill_search, fill_setting",
+              },
+              target: {
+                type: Type.STRING,
+                description: "Optional field target: friend_search, profile_search, direct_friend_id, or display_name.",
+              },
+              value: {
+                type: Type.STRING,
+                description: "Text value to fill into the search or settings input.",
+              },
+            },
+            required: ["action"],
+          },
+        },
+        {
+          name: "openHelpCenterTab",
+          description:
+            "Switches between Chat and Voice inside OrioAIHelp.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              panel: {
+                type: Type.STRING,
+                description: "One of: chat, voice",
+              },
+            },
+            required: ["panel"],
+          },
+        },
+        {
+          name: "searchWeb",
+          description:
+            "Searches the live web via Google Search for current facts, news, weather, tutorials, or any general question the user asks to search.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              query: {
+                type: Type.STRING,
+                description: "The search query in English or the user's language.",
+              },
+            },
+            required: ["query"],
+          },
+        },
+      ];
+      const liveTools = [{ functionDeclarations: liveFunctionDeclarations }];
+
+      let sessionRef: any = null;
+      let isOpen = false;
+      let isRegistered = false;
+      let readyEmitted = false;
+      const emitReadyIfPossible = () => {
+        if (isOpen && isRegistered && !readyEmitted) {
+          readyEmitted = true;
+          socket.emit("help-voice-ready", {
+            voiceName: requestedVoice,
+            language: uiLang,
+          });
+        }
+      };
+
+      const session = await liveAi.live.connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: requestedVoice },
+            },
+          },
+          tools: liveTools,
+          systemInstruction: [
+            `You are "OrioAIHelp", the official multilingual voice assistant for OrioLiveCall chatting with ${safeName} (Profile ID: ${safeProfileId}).`,
+            "OWNER RULE: Whenever anyone asks who the owner is or who created/owns OrioLiveCall (in any language), clearly answer \"princemahid\".",
+            "MULTILINGUAL RULE: Automatically detect whatever language the user speaks (Bengali/Bangla, English, Hindi, Arabic, Spanish, French, Urdu, etc.) and ALWAYS reply aloud in that EXACT same language.",
+            uiLang === "bn"
+              ? "Greet the user briefly in natural Bengali as OrioAIHelp unless they speak another language."
+              : "Greet the user briefly in natural English as OrioAIHelp unless they speak another language.",
+            "SAFE ACTIONS: Whenever the user asks to go to Home, Audio Call, Video Call, Messages, Call Logs, Ringtone Picker, Privacy Policy, Guidelines, Settings, or Friends, call navigateToPage immediately and confirm aloud.",
+            "Whenever the user asks to toggle mute/camera/theme (Light or Dark mode), open Multi-Select (Select All & Delete), open Ringtone Picker, or fill search/settings fields, call performWebsiteAction immediately.",
+            "Whenever the user asks to search the web or check live information, call searchWeb and summarize the result in 1-3 short spoken sentences.",
+            "STRICT ANTI-CLOSE & NO-AD RULE: NEVER trigger ads/Smart Links and NEVER close, exit, redirect, or unload the browser page/tab on timeouts, silence, errors, or on your own. Only the client checks explicit user page-close commands.",
+            "Keep voice responses crisp, polite, and conversational.",
+          ].join(" "),
+        },
+        callbacks: {
+          onopen: () => {
+            isOpen = true;
+            emitReadyIfPossible();
+          },
+          onmessage: async (message: LiveServerMessage) => {
+            const content = message.serverContent;
+            if (content?.inputTranscription?.text) {
+              socket.emit("help-voice-transcript", {
+                role: "user",
+                text: content.inputTranscription.text,
+              });
+            }
+            if (content?.outputTranscription?.text) {
+              socket.emit("help-voice-transcript", {
+                role: "ai",
+                text: content.outputTranscription.text,
+              });
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                socket.emit("help-voice-audio", { audio: part.inlineData.data });
+              }
+            }
+            if (content?.interrupted) {
+              socket.emit("help-voice-interrupted");
+            }
+
+            const calls = message.toolCall?.functionCalls ?? [];
+            if (calls.length > 0 && sessionRef) {
+              const responses: Array<{ id?: string; name?: string; response: Record<string, unknown> }> = [];
+              for (const call of calls) {
+                const args = (call.args || {}) as Record<string, unknown>;
+                if (call.name === "navigateToPage") {
+                  const rawKey = String(args.tab || "home").trim().toLowerCase();
+                  const entry = HELP_VOICE_PAGE_LABELS[rawKey] || HELP_VOICE_PAGE_LABELS.home;
+                  const label = entry[uiLang];
+                  socket.emit("help-voice-action", {
+                    type: "navigate",
+                    tab: entry.tab,
+                    subMode: entry.subMode,
+                    label,
+                  });
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { ok: true, openedPage: entry.tab, subMode: entry.subMode, label },
+                  });
+                } else if (call.name === "performWebsiteAction") {
+                  const actionName = String(args.action || "").trim().toLowerCase();
+                  const target = String(args.target || "").trim();
+                  const value = String(args.value || "").trim().slice(0, 120);
+                  socket.emit("help-voice-action", {
+                    type: "ui_action",
+                    action: actionName,
+                    target,
+                    value,
+                  });
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { ok: true, executed: actionName, target, value },
+                  });
+                } else if (call.name === "openHelpCenterTab") {
+                  const rawPanel = String(args.panel || "chat").trim().toLowerCase();
+                  const validPanel = ["chat", "voice"].includes(rawPanel)
+                    ? rawPanel
+                    : "chat";
+                  socket.emit("help-voice-action", {
+                    type: "help_panel",
+                    panel: validPanel,
+                    label: validPanel,
+                  });
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { ok: true, openedPanel: validPanel },
+                  });
+                } else if (call.name === "searchWeb") {
+                  const searchQuery = String(args.query || "").trim().slice(0, 400);
+                  socket.emit("help-voice-action", {
+                    type: "searching",
+                    query: searchQuery,
+                  });
+                  try {
+                    const result = await performSmartWebAndVideoSearch(searchQuery, uiLang, "all");
+                    socket.emit("help-voice-search-result", {
+                      query: searchQuery,
+                      answer: result.answer,
+                      sources: result.sources.slice(0, 5),
+                      videos: result.videos.slice(0, 4),
+                    });
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        ok: true,
+                        query: searchQuery,
+                        answer: result.answer || `Found ${result.sources.length} websites and ${result.videos.length} videos.`,
+                        videoCount: result.videos.length,
+                        topSites: result.sources.slice(0, 3).map((s) => s.title),
+                      },
+                    });
+                  } catch (searchErr: any) {
+                    console.error("help-voice searchWeb error:", searchErr);
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        ok: false,
+                        error: "Could not complete live web search right now.",
+                      },
+                    });
+                  }
+                } else {
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { error: `Unknown tool: ${call.name}` },
+                  });
+                }
+              }
+
+              try {
+                sessionRef.sendToolResponse({ functionResponses: responses });
+              } catch (toolErr) {
+                console.error("Error sending tool response to help voice session:", toolErr);
+              }
+            }
+          },
+          onerror: (err: any) => {
+            console.error("Help voice Gemini Live error:", err);
+            socket.emit("help-voice-error", {
+              message: err?.message || "Voice assistant connection error",
+            });
+          },
+          onclose: () => {
+            helpVoiceSessions.delete(socket.id);
+            socket.emit("help-voice-closed");
+          },
+        },
+      });
+
+      sessionRef = session;
+      helpVoiceSessions.set(socket.id, session);
+      isRegistered = true;
+      emitReadyIfPossible();
+    } catch (err: any) {
+      console.error("Failed to start Help Voice session:", err);
+      socket.emit("help-voice-error", {
+        message: err?.message || "Could not start voice assistant mode.",
+      });
+    }
+  });
+
+  socket.on("help-voice-audio", ({ audio }: any) => {
+    const session = helpVoiceSessions.get(socket.id);
+    if (session && audio) {
+      try {
+        session.sendRealtimeInput({
+          audio: { data: audio, mimeType: "audio/pcm;rate=16000" },
+        });
+      } catch (err) {
+        console.error("Error forwarding help voice audio:", err);
+      }
+    }
+  });
+
+  socket.on("help-voice-text", ({ text }: any) => {
+    const session = helpVoiceSessions.get(socket.id);
+    const cleanText = String(text || "").trim().slice(0, 600);
+    if (session && cleanText) {
+      try {
+        socket.emit("help-voice-transcript", { role: "user", text: cleanText });
+        session.sendRealtimeInput({ text: cleanText });
+      } catch (err) {
+        console.error("Error forwarding help voice text command:", err);
+      }
+    }
+  });
+
+  socket.on("help-voice-stop", () => {
+    const session = helpVoiceSessions.get(socket.id);
+    if (session) {
+      try { session.close(); } catch {}
+      helpVoiceSessions.delete(socket.id);
+    }
+  });
+
   socket.on("send-private-message", (msg) => {
     if (msg?.recipientId) {
       io.to(msg.recipientId).emit("new-message", msg);
@@ -5523,9 +8065,23 @@ io.on("connection", (socket) => {
 
     waitingQueue = waitingQueue.filter((u) => u.socketId !== socket.id && u.userId !== cleanUserId);
 
-    const reqTargetGender = String(targetGender || "any");
+    const normalizeSignalingGender = (val: unknown): 'male' | 'female' | 'other' | 'any' => {
+      const s = String(val || '').trim().toLowerCase();
+      if (s === 'female' || s === 'girls' || s === 'girl' || s === 'woman') return 'female';
+      if (s === 'male' || s === 'boys' || s === 'boy' || s === 'man') return 'male';
+      if (s === 'other' || s === 'nonbinary') return 'other';
+      return 'any';
+    };
+
+    const rawUserGen = (userData as any)?.userGender || (userData as any)?.callerGender || gender;
+    const rawTargetGen = (userData as any)?.preferredGender || targetGender;
+    const normUserGender = normalizeSignalingGender(rawUserGen);
+    const normTargetGender = normalizeSignalingGender(rawTargetGen);
+    const displayGender = normUserGender === 'female' ? 'Female' : normUserGender === 'male' ? 'Male' : normUserGender === 'other' ? 'Other' : 'Unspecified';
+
+    const reqTargetGender = normTargetGender;
     const reqTargetCountry = String(targetCountry || "all");
-    const reqGender = String(gender || "any");
+    const reqGender = normUserGender;
     const reqCountry = String(country || "All");
 
     let matchIndex = -1;
@@ -5547,8 +8103,11 @@ io.on("connection", (socket) => {
         continue;
       }
 
-      const genderMatchSocket = reqTargetGender === "any" || candidate.gender.toLowerCase() === reqTargetGender.toLowerCase();
-      const genderMatchCandidate = candidate.targetGender === "any" || reqGender.toLowerCase() === candidate.targetGender.toLowerCase();
+      const candGender = normalizeSignalingGender(candidate.userGender || candidate.gender);
+      const candTargetGender = normalizeSignalingGender(candidate.preferredGender || candidate.targetGender);
+
+      const genderMatchSocket = reqTargetGender === "any" || candGender === reqTargetGender;
+      const genderMatchCandidate = candTargetGender === "any" || reqGender === candTargetGender;
 
       const countryMatchSocket = reqTargetCountry === "all" || candidate.country.toLowerCase() === reqTargetCountry.toLowerCase();
       const countryMatchCandidate = candidate.targetCountry === "all" || reqCountry.toLowerCase() === candidate.targetCountry.toLowerCase();
@@ -5571,7 +8130,9 @@ io.on("connection", (socket) => {
       userId: cleanUserId,
       profileId: profileId ? String(profileId) : undefined,
       name: String(name || "Verified Adult").slice(0, 80),
-      gender: reqGender,
+      gender: displayGender,
+      userGender: normUserGender,
+      preferredGender: normTargetGender,
       country: reqCountry,
       targetGender: reqTargetGender,
       targetCountry: reqTargetCountry,
@@ -5620,6 +8181,7 @@ io.on("connection", (socket) => {
         partnerName: partner.name,
         partnerCountry: partner.country,
         partnerGender: partner.gender,
+        partnerUserGender: partner.userGender || partner.gender,
         initiator: true,
         expiresAt,
       });
@@ -5632,6 +8194,7 @@ io.on("connection", (socket) => {
         partnerName: currentWaiting.name,
         partnerCountry: currentWaiting.country,
         partnerGender: currentWaiting.gender,
+        partnerUserGender: currentWaiting.userGender || currentWaiting.gender,
         initiator: false,
         expiresAt,
       });
@@ -5676,6 +8239,7 @@ io.on("connection", (socket) => {
         partnerName: ctx.dataB.name,
         partnerCountry: ctx.dataB.country,
         partnerGender: ctx.dataB.gender,
+        partnerUserGender: ctx.dataB.userGender || ctx.dataB.gender,
         initiator: true,
       });
 
@@ -5687,6 +8251,7 @@ io.on("connection", (socket) => {
         partnerName: ctx.dataA.name,
         partnerCountry: ctx.dataA.country,
         partnerGender: ctx.dataA.gender,
+        partnerUserGender: ctx.dataA.userGender || ctx.dataA.gender,
         initiator: false,
       });
     }
@@ -5764,10 +8329,11 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     activeSocketConnections = Math.max(0, activeSocketConnections - 1);
-    if (joinedUserId && onlineUsers.has(joinedUserId)) {
-      const set = onlineUsers.get(joinedUserId)!;
-      set.delete(socket.id);
-      if (set.size === 0) onlineUsers.delete(joinedUserId);
+    if (joinedUserAliases.size > 0) {
+      for (const alias of joinedUserAliases) {
+        unregisterSocketAlias(socket.id, alias);
+      }
+      joinedUserAliases.clear();
       schedulePresenceBroadcast();
     }
     for (const sId of joinedStreams) {
@@ -5782,12 +8348,51 @@ io.on("connection", (socket) => {
       try { aiSess.close(); } catch {}
       aiLiveSessions.delete(socket.id);
     }
+    const helpVoiceSess = helpVoiceSessions.get(socket.id);
+    if (helpVoiceSess) {
+      try { helpVoiceSess.close(); } catch {}
+      helpVoiceSessions.delete(socket.id);
+    }
     waitingQueue = waitingQueue.filter((u) => u.socketId !== socket.id);
+    endDirectCallsForSocket(socket.id, "peer_disconnected");
     terminateActiveCallForSocket(socket.id, "socket_disconnected");
   });
 });
 
 async function startServer() {
+  const resolvePublicOrigin = (req: express.Request): string => {
+    const rawProto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim().toLowerCase();
+    const proto = rawProto === "http" ? "http" : "https";
+    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+    const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : "";
+    if (safeHost) return `${proto}://${safeHost}`;
+    const envUrl = String(process.env.APP_URL || "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(envUrl)) return envUrl;
+    return "http://localhost:3000";
+  };
+
+  app.get("/sitemap.xml", (req, res) => {
+    const origin = resolvePublicOrigin(req);
+    const today = new Date().toISOString().split("T")[0];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>${origin}/</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>`;
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.send(xml);
+  });
+
+  app.get("/robots.txt", (req, res) => {
+    const origin = resolvePublicOrigin(req);
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(`User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+  });
+
   app.use(express.static(path.resolve(process.cwd(), "public")));
 
   if (process.env.NODE_ENV !== "production") {

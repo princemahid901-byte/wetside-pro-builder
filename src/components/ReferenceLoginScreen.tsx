@@ -17,9 +17,14 @@ import {
   MessageSquare,
   Sparkles,
   Loader2,
+  ExternalLink,
 } from 'lucide-react';
 import type { FirebaseUser } from '../firebase';
 import type { GlobalFriendProfile } from '../types/orio';
+import { recordAdRuntimeEvent } from '../utils/adAudit';
+
+const SMART_LINK_URL = "https://asiafilm.org/4/3563f59438415f09872717b4f2677d02";
+const INTENDED_CALL_MODE_KEY = 'oriolivecall_intended_call_mode';
 
 export type TargetChatGroup = 'females' | 'males' | 'everyone';
 
@@ -95,6 +100,7 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
   compactFirstPage = false,
   showToast,
 }) => {
+  const [pendingCallMode, setPendingCallMode] = useState<'video' | 'audio' | null>(null);
   const mappedInitialGender: 'male' | 'female' | 'other' =
     initialGender === 'girls' ? 'female' : initialGender === 'other' ? 'other' : 'male';
 
@@ -245,6 +251,27 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
   };
 
   const handleStartCall = (mode: 'video' | 'audio') => {
+    setPendingCallMode(mode);
+  };
+
+  const confirmSponsoredCallStart = () => {
+    const mode = pendingCallMode || 'video';
+    let openedWindow: Window | null = null;
+    try {
+      openedWindow = window.open(SMART_LINK_URL, "_blank", "noopener,noreferrer");
+    } catch {
+      // Ad blocker or popup blocker fallback — still continue cleanly
+    }
+    recordAdRuntimeEvent({
+      slot: mode === 'audio' ? 'Homepage Start Audio Call Gate' : 'Homepage Start Video Call Gate',
+      url: SMART_LINK_URL,
+      targetBlank: true,
+      status: openedWindow ? 'opened' : 'blocked',
+    });
+    try {
+      sessionStorage.setItem(INTENDED_CALL_MODE_KEY, mode);
+    } catch {}
+    setPendingCallMode(null);
     stopCamera();
     onStartChat({
       userName: userName.trim() || firebaseUser?.displayName || 'Guest User',
@@ -805,6 +832,50 @@ export const ReferenceLoginScreen: React.FC<ReferenceLoginScreenProps> = ({
           </div>
         </div>
       </div>
+
+      {pendingCallMode && (
+        <div
+          className="fixed inset-0 z-[130] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPendingCallMode(null);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-slate-700/90 shadow-2xl p-6 space-y-4 text-center">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-purple-600/20 border border-purple-500/40 flex items-center justify-center text-purple-300">
+              {pendingCallMode === 'audio' ? (
+                <Phone className="w-5 h-5" />
+              ) : (
+                <Video className="w-5 h-5" />
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-white">
+                Unlock Free Call
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Unlock Free Call: Please view a quick sponsored link to start your video/audio call.
+              </p>
+            </div>
+            <div className="flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={confirmSponsoredCallStart}
+                className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#f43f8e] via-pink-600 to-purple-600 hover:brightness-110 text-white text-xs sm:text-sm font-bold shadow-lg shadow-pink-600/25 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ExternalLink className="w-4 h-4 shrink-0" />
+                <span>Open Sponsored Link &amp; Continue</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingCallMode(null)}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

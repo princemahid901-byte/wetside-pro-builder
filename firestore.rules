@@ -46,6 +46,12 @@ service cloud.firestore {
       return isGroupMember(groupId) && get(/databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid)).data.role == 'admin';
     }
 
+    function isGroupOwner(groupId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/global_groups/$(groupId))
+        && get(/databases/$(database)/documents/global_groups/$(groupId)).data.createdByUid == request.auth.uid;
+    }
+
     function canReadGroup(groupId) {
       return isSignedIn() && (
         get(/databases/$(database)/documents/global_groups/$(groupId)).data.visibility == 'public' ||
@@ -144,11 +150,13 @@ service cloud.firestore {
 
     function isValidMessageReply(data, replyId) {
       return data.keys().hasAll(['id', 'clientMsgId', 'parentType', 'parentMessageId', 'authorUid', 'authorProfileId', 'authorName', 'authorCountry', 'text', 'likesCount', 'deleted', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'clientMsgId', 'parentType', 'parentMessageId', 'groupId', 'replyPreview', 'authorUid', 'authorProfileId', 'authorName', 'authorUsername', 'authorAvatar', 'authorCountry', 'text', 'imageUrl', 'language', 'likesCount', 'deleted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientMsgId', 'parentType', 'parentMessageId', 'parentReplyId', 'replyToReplyAuthor', 'groupId', 'replyPreview', 'authorUid', 'authorProfileId', 'authorName', 'authorUsername', 'authorAvatar', 'authorCountry', 'text', 'imageUrl', 'language', 'likesCount', 'deleted', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == replyId && data.id.size() <= 64
         && data.clientMsgId is string && isValidId(data.clientMsgId) && data.clientMsgId.size() <= 64
         && data.parentType in ['global', 'group']
         && data.parentMessageId is string && isValidId(data.parentMessageId) && data.parentMessageId.size() <= 64
+        && (!('parentReplyId' in data) || (data.parentReplyId is string && isValidId(data.parentReplyId) && data.parentReplyId.size() <= 64))
+        && (!('replyToReplyAuthor' in data) || (data.replyToReplyAuthor is string && data.replyToReplyAuthor.size() <= 100))
         && (!('groupId' in data) || (data.groupId is string && isValidId(data.groupId) && data.groupId.size() <= 64))
         && (!('replyPreview' in data) || (data.replyPreview is string && data.replyPreview.size() <= 240))
         && data.authorUid is string && data.authorUid.size() > 0 && data.authorUid.size() <= 128
@@ -756,11 +764,11 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
-          (existing().authorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'deleted', 'updatedAt'])) ||
-          (isGroupAdmin(existing().groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'updatedAt'])) ||
+          (existing().authorUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt'])) ||
+          ((isGroupAdmin(existing().groupId) || isGroupOwner(existing().groupId)) && incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'updatedAt'])) ||
           (isGroupMember(existing().groupId) && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'replyCount', 'updatedAt']))
         );
-      allow delete: if isAdmin() && isValidId(messageId);
+      allow delete: if isVerified() && isValidId(messageId) && (isAdmin() || isGroupAdmin(existing().groupId) || isGroupOwner(existing().groupId));
     }
 
     // Collection: /notifications/{notificationId}

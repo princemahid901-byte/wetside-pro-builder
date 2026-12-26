@@ -834,6 +834,8 @@ export async function publishMessageReplyToFirestore(
     clientMsgId: string;
     parentType: 'global' | 'group';
     parentMessageId: string;
+    parentReplyId?: string;
+    replyToReplyAuthor?: string;
     groupId?: string;
     replyPreview?: string;
     authorProfileId: string;
@@ -864,6 +866,8 @@ export async function publishMessageReplyToFirestore(
         clientMsgId: reply.clientMsgId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64),
         parentType: reply.parentType,
         parentMessageId: safeParentId,
+        ...(reply.parentReplyId ? { parentReplyId: reply.parentReplyId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) } : {}),
+        ...(reply.replyToReplyAuthor ? { replyToReplyAuthor: reply.replyToReplyAuthor.slice(0, 100) } : {}),
         ...(reply.groupId ? { groupId: reply.groupId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) } : {}),
         ...(reply.replyPreview ? { replyPreview: reply.replyPreview.slice(0, 240) } : {}),
         authorUid: fbUser.uid,
@@ -1032,6 +1036,23 @@ export async function publishGroupMessageToFirestore(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteGroupMessageInFirestore(
+  fbUser: FirebaseUser,
+  messageId: string
+) {
+  if (!isRealFirebaseSession(fbUser)) return;
+  const safeId = messageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const path = `group_messages/${safeId}`;
+  try {
+    await updateDoc(doc(db, 'group_messages', safeId), {
+      deleted: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

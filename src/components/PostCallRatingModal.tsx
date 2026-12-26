@@ -84,9 +84,13 @@ export const PostCallRatingModal: React.FC<PostCallRatingModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="post-call-rating-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onSkip();
+      }}
       className={`${isFullscreenStage ? 'absolute' : 'fixed'} inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4 overflow-y-auto`}
     >
       <form
+        onClick={(e) => e.stopPropagation()}
         onSubmit={handleFormSubmit}
         className="w-full max-w-md rounded-3xl bg-slate-900 border border-purple-500/40 shadow-2xl shadow-purple-950/50 p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150"
       >

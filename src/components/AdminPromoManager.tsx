@@ -16,7 +16,6 @@ const TARGET_TAB_OPTIONS: Array<{ value: PromotionTargetTab; label: string }> = 
   { value: 'chat', label: 'Free Video Connect' },
   { value: 'friends', label: 'Global Friends' },
   { value: 'videos', label: 'Free Videos & Search' },
-  { value: 'live', label: 'Free Live Rooms' },
   { value: 'creators', label: 'Discover Profiles' },
   { value: 'shorts', label: 'Hot Shorts' },
 ];

@@ -983,7 +983,7 @@ export const InstagramCameraStudio: React.FC<Props> = ({
           {/* Photo Canvas Working Area */}
           <div className="relative flex-1 flex items-center justify-center p-4 overflow-hidden">
             <div
-              className="relative max-w-md max-h-[580px] w-full h-full flex items-center justify-center rounded-2xl overflow-hidden shadow-2xl bg-black"
+              className="relative max-w-md max-h-[62dvh] w-full h-full flex items-center justify-center rounded-2xl overflow-hidden shadow-2xl bg-black"
               style={{
                 transform: `rotate(${rotation}deg) scaleX(${isFlippedH ? -1 : 1})`,
                 transition: 'transform 0.3s ease',
@@ -1304,7 +1304,7 @@ export const InstagramCameraStudio: React.FC<Props> = ({
 
           {/* Main Video Preview with Timeline Scrub */}
           <div className="relative flex-1 flex items-center justify-center p-4 overflow-hidden">
-            <div className="relative max-w-sm max-h-[580px] w-full h-full rounded-2xl overflow-hidden shadow-2xl bg-black flex items-center justify-center">
+            <div className="relative max-w-sm max-h-[62dvh] w-full h-full rounded-2xl overflow-hidden shadow-2xl bg-black flex items-center justify-center">
               <video
                 ref={videoPlayerRef}
                 src={workingVideoUrl}

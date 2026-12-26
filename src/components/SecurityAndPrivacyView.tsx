@@ -7,17 +7,22 @@ import {
   Video,
   Cookie,
   UserCheck,
-  ExternalLink,
-  Copy,
-  Check,
   FileText,
   Activity,
   RefreshCw,
   Users,
   MessageSquare,
-  Sparkles,
+  MicOff,
+  Trash2,
+  Scale,
+  Megaphone,
+  Database,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { UserPrivacySettings, AgeVerificationPublicStatus } from '../types/orio';
+import { BrandMark } from './BrandMark';
+import { clearSavedBrandLogo } from '../utils/brandLogo';
 
 interface SecurityAndPrivacyViewProps {
   lang: 'en' | 'bn';
@@ -28,6 +33,7 @@ interface SecurityAndPrivacyViewProps {
   onOpenAgeModal: () => void;
   onUpdateExtendedPrivacy: (patch: Partial<UserPrivacySettings>) => void;
   onResetCookies: () => void;
+  onClearLocalData?: () => void;
   showToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -40,76 +46,88 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
   onOpenAgeModal,
   onUpdateExtendedPrivacy,
   onResetCookies,
+  onClearLocalData,
   showToast,
 }) => {
-  const [copiedEmbed, setCopiedEmbed] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'widget' | 'policies'>('overview');
+  const [activeTab, setActiveTab] = useState<'policy' | 'controls' | 'notice'>('policy');
   const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
-  const [_diagnosticsResult, setDiagnosticsResult] = useState<{
+  const [confirmClearLocal, setConfirmClearLocal] = useState(false);
+  const [diagnosticsResult, setDiagnosticsResult] = useState<{
     webrtc: boolean;
     cookies: boolean;
     age: boolean;
   }>({
-    webrtc: true,
-    cookies: true,
+    webrtc: typeof window !== 'undefined' && Boolean(window.RTCPeerConnection),
+    cookies: typeof navigator !== 'undefined' && navigator.cookieEnabled,
     age: Boolean(ageVerifyStatus?.verified),
   });
 
+  const isBn = lang === 'bn';
+
   const t = {
     en: {
-      title: "Security & Privacy Center",
-      subtitle: "Enterprise-grade safety, WebRTC peer-to-peer encryption, zero server video recording, and strict 18+ adult protection.",
-      guardianWidget: "Orio Privacy Guardian Widget",
-      widgetDesc: "Interactive real-time safety monitor and embeddable badge for your profile and external sites.",
-      adult18Title: "Adult 18+ Confirmation",
-      adult18Verified: "18+ Adult Confirmed",
-      adult18Unverified: "Tickmark Confirmation Required",
-      adult18Desc: "Simple one-click 18+ tickmark confirmation for instant, privacy-first access.",
-      webrtcTitle: "WebRTC P2P Video Privacy",
-      webrtcStatus: "Zero Server Recording Active",
-      webrtcDesc: "All 1-on-1 calls run directly peer-to-peer using DTLS/SRTP encryption. Calls are never recorded or stored on any server.",
-      cookiesTitle: "Google Cookies & Consent",
-      cookiesDesc: "Essential session cookies enabled with verified 18+ confirmation. No cross-site ad trackers.",
-      messagingTitle: "Messaging & Presence Gates",
-      messagingDesc: "Manage who can send you direct messages and toggle whether your online presence is visible.",
-      copyEmbed: "Copy Widget Embed Code",
-      copied: "Copied Code! ✓",
-      openHtmlPage: "Open Standalone HTML Page",
-      privacyLevel: "Live Privacy Level",
-      onlineStatusToggle: "Show Online Status",
-      directoryToggle: "Appear in Global Friends Directory",
-      requestsToggle: "Allow Friend Requests",
-      messagingPrivacyLabel: "Direct Messaging Access",
-      runCheck: "Run Security Diagnostics",
+      pageBadge: 'OrioLiveCall Privacy Policy • /privacy',
+      title: 'Privacy Policy & Call Privacy Controls',
+      subtitle:
+        'A transparent explanation of what data OrioLiveCall processes, how camera and microphone permissions work during calls, what is stored in your browser, and how third-party advertising scripts operate.',
+      callNoticeBadge: 'Call Privacy Notice: Camera & Mic Active Only During Calls • No Built-In Secret Recording',
+      lastUpdated: 'Effective Date: 2026 • Bilingual Policy (EN / BN)',
+      tabPolicy: 'Privacy Policy',
+      tabControls: 'Privacy & Visibility Controls',
+      tabNotice: 'No Secret Recording & Technical Check',
+      noRecordingHeading: 'No Secret Recording Policy',
+      noRecordingPoints: [
+        'OrioLiveCall does NOT run any background or hidden audio/video recording during calls or on idle screens.',
+        'Your camera and microphone activate ONLY when you explicitly start a call, accept an incoming call, or turn on camera preview.',
+        'As soon as you end, decline, or exit a call, active media stream tracks are stopped immediately (track.stop()) and detached from the video element.',
+        'Our calling client does not save or upload call recordings to local disk or cloud storage.',
+      ],
+      adult18Title: '18+ Eligibility Confirmation',
+      adult18Verified: '18+ Confirmed',
+      adult18Unverified: 'Confirmation Pending',
+      adult18Desc: 'Access to adult matching and calling features requires user confirmation of being 18 or older.',
+      cookiesTitle: 'Cookies & Consent',
+      cookiesDesc: 'Essential preference storage for theme, session continuity, and 18+ confirmation.',
+      messagingTitle: 'Messaging & Profile ID',
+      messagingDesc: 'Manage direct message access, online status visibility, and directory listing.',
+      onlineStatusToggle: 'Show Online Status',
+      directoryToggle: 'Appear in Global Friends Directory',
+      requestsToggle: 'Allow Friend Requests',
+      messagingPrivacyLabel: 'Direct Messaging Access',
+      runCheck: 'Check Browser Media Support',
     },
     bn: {
-      title: "নিরাপত্তা ও গোপনীয়তা কেন্দ্র",
-      subtitle: "কঠোর ১৮+ প্রাপ্তবয়স্ক নিশ্চিতকরণ, ওয়েবরটিসি পিয়ার-টু-পিয়ার এনক্রিপশন এবং কোনো সার্ভার ভিডিও রেকর্ডিং ছাড়া পূর্ণ নিরাপত্তা।",
-      guardianWidget: "অরিও প্রাইভেসি গার্ডিয়ান উইজেট",
-      widgetDesc: "রিয়েল-টাইম নিরাপত্তা মনিটর এবং ওয়েবসাইটে যুক্ত করার মতো ইন্টারঅ্যাকটিভ ব্যাজ উইজেট।",
-      adult18Title: "১৮+ প্রাপ্তবয়স্ক নিশ্চিতকরণ",
-      adult18Verified: "১৮+ প্রাপ্তবয়স্ক নিশ্চিত",
-      adult18Unverified: "বয়স যাচাইকরণ প্রয়োজন",
-      adult18Desc: "সার্ভারে সংরক্ষিত জন্মতারিখ ও ক্রিপ্টোগ্রাফিক SHA-256 হ্যাশের মাধ্যমে সুরক্ষিত।",
-      webrtcTitle: "ওয়েবরটিসি ভিডিও গোপনীয়তা",
-      webrtcStatus: "জিরো সার্ভার রেকর্ডিং সক্রিয়",
-      webrtcDesc: "সমস্ত ১-অন-১ ভিডিও কল সরাসরি পিয়ার-টু-পিয়ার এনক্রিপশনের মাধ্যমে চলে। কখনোই কোনো কল রেকর্ড বা সংরক্ষণ করা হয় না।",
-      cookiesTitle: "গুগল কুকিজ ও সম্মতি",
-      cookiesDesc: "১৮+ সম্মতির ভিত্তিতে শুধুমাত্র প্রয়োজনীয় নিরাপত্তা কুকিজ ব্যবহৃত হয়। কোনো অনাকাঙ্ক্ষিত ট্র্যাকিং নেই।",
-      messagingTitle: "মেসেজিং ও উপস্থিতি নিয়ন্ত্রণ",
-      messagingDesc: "কে আপনাকে মেসেজ পাঠাতে পারবে তা নির্ধারণ করুন এবং অনলাইন স্ট্যাটাস চালু/বন্ধ রাখুন।",
-      copyEmbed: "উইজেট কোড কপি করুন",
-      copied: "কোড কপি হয়েছে! ✓",
-      openHtmlPage: "পূর্ণাঙ্গ এইচটিএমএল পেজ খুলুন",
-      privacyLevel: "বর্তমান গোপনীয়তা মোড",
-      onlineStatusToggle: "অনলাইন স্ট্যাটাস দেখান",
-      directoryToggle: "গ্লোবাল ফ্রেন্ডস তালিকায় দেখান",
-      requestsToggle: "ফ্রেন্ড রিকোয়েস্ট গ্রহণ করুন",
-      messagingPrivacyLabel: "মেসেজ পাঠানোর অনুমতি",
-      runCheck: "নিরাপত্তা পরীক্ষা চালান",
+      pageBadge: 'অরিও লাইভ কল প্রাইভেসি পলিসি • /privacy',
+      title: 'প্রাইভেসি পলিসি ও কল গোপনীয়তা নিয়ন্ত্রণ',
+      subtitle:
+        'OrioLiveCall কী তথ্য প্রক্রিয়া করে, কল চলাকালীন ক্যামেরা ও মাইক্রোফোন কীভাবে কাজ করে, আপনার ব্রাউজারে কী সংরক্ষিত থাকে এবং বিজ্ঞাপন স্ক্রিপ্ট কীভাবে চলে তার স্বচ্ছ বিবরণ।',
+      callNoticeBadge: 'Call Privacy Notice: Camera & Mic Active Only During Calls • No Built-In Secret Recording',
+      lastUpdated: 'কার্যকর তারিখ: ২০২৬ • দ্বিভাষিক নীতিমালা (EN / BN)',
+      tabPolicy: 'প্রাইভেসি পলিসি',
+      tabControls: 'গোপনীয়তা সেটিংস',
+      tabNotice: 'গোপন রেকর্ডিং নয় ও কারিগরি তথ্য',
+      noRecordingHeading: 'কোনো গোপন রেকর্ডিং নয় (No Secret Recording Policy)',
+      noRecordingPoints: [
+        'OrioLiveCall কল চলাকালীন বা সাধারণ স্ক্রিনে কোনো ব্যাকগ্রাউন্ড বা গোপন অডিও/ভিডিও রেকর্ডিং চালায় না।',
+        'আপনি নিজে কল শুরু করলে, ইনকামিং কল রিসিভ করলে অথবা ক্যামেরা প্রিভিউ চালু করলেই কেবল ক্যামেরা ও মাইক্রোফোন চালু হয়।',
+        'কল শেষ করলে, ডিক্লাইন করলে বা কল পেজ থেকে বের হলে সাথে সাথেই সমস্ত মিডিয়া ট্র্যাক বন্ধ হয়ে যায় (track.stop())।',
+        'কলিং ক্লায়েন্ট কখনোই কল রেকর্ডিং ডিস্ক বা ক্লাউডে সংরক্ষণ বা আপলোড করে না।',
+      ],
+      adult18Title: '১৮+ বয়স নিশ্চিতকরণ',
+      adult18Verified: '১৮+ নিশ্চিতকৃত',
+      adult18Unverified: 'নিশ্চিতকরণ বাকি',
+      adult18Desc: 'কলিং ও ম্যাচিং ফিচার ব্যবহারের জন্য ব্যবহারকারীর ১৮ বছর বা তার বেশি বয়স নিশ্চিত করা প্রয়োজন।',
+      cookiesTitle: 'কুকিজ ও সম্মতি',
+      cookiesDesc: 'থিম, সেশন রিকভারি এবং ১৮+ সম্মতি মনে রাখার জন্য প্রয়োজনীয় ব্রাউজার স্টোরেজ।',
+      messagingTitle: 'মেসেজিং ও প্রোফাইল আইডি',
+      messagingDesc: 'কে আপনাকে সরাসরি মেসেজ পাঠাতে পারবে এবং অনলাইন স্ট্যাটাস দেখাবে কিনা তা নিয়ন্ত্রণ করুন।',
+      onlineStatusToggle: 'অনলাইন স্ট্যাটাস দেখান',
+      directoryToggle: 'গ্লোবাল ফ্রেন্ডস তালিকায় দেখান',
+      requestsToggle: 'ফ্রেন্ড রিকোয়েস্ট গ্রহণ করুন',
+      messagingPrivacyLabel: 'মেসেজ পাঠানোর অনুমতি',
+      runCheck: 'ব্রাউজার মিডিয়া সাপোর্ট পরীক্ষা করুন',
     },
   }[lang];
-
 
   const handleRunDiagnostics = () => {
     setDiagnosticsRunning(true);
@@ -120,275 +138,642 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
         age: Boolean(ageVerifyStatus?.verified),
       });
       setDiagnosticsRunning(false);
-      showToast('All security protocols verified active.', 'success');
-    }, 600);
+      showToast(
+        isBn
+          ? 'ব্রাউজার WebRTC ও স্থানীয় স্টোরেজ স্ট্যাটাস আপডেট হয়েছে।'
+          : 'Browser WebRTC and local storage status refreshed.',
+        'success'
+      );
+    }, 350);
+  };
+
+  const handleClearBrowserLocalData = () => {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key) continue;
+        if (
+          key === 'orio_theme' ||
+          key === 'oriolivecall_cookie_consent' ||
+          key === 'oriolivecall_age18_confirmed' ||
+          key === 'oriolivecall_guidelines_agreed' ||
+          key === 'oriolivecall_custom_ringtone' ||
+          key.startsWith('orio_friend_ringtone_')
+        ) {
+          keysToRemove.push(key);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+      sessionStorage.removeItem('oriolivecall_intended_call_mode');
+      clearSavedBrandLogo();
+    } catch {}
+
+    setConfirmClearLocal(false);
+    if (onClearLocalData) {
+      onClearLocalData();
+    } else {
+      showToast(
+        isBn
+          ? 'ঐচ্ছিক লোকাল ডেটা (থিম, লোগো, রিংটোন ও কুকি পছন্দ) মুছে ফেলা হয়েছে।'
+          : 'Optional local browser data (theme, uploaded logo, ringtones & cookie choice) cleared.',
+        'success'
+      );
+    }
   };
 
   return (
-    <div className="max-w-6xl mx-auto p-4 sm:p-8 space-y-8 w-full flex-1">
-      
-      {/* HEADER SECTION */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-purple-500/30 shadow-2xl relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-80 h-80 bg-purple-600/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
-        <div className="space-y-2 relative z-10 max-w-2xl">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-purple-950/70 border border-purple-500/40 text-purple-300 text-xs font-bold">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span>OrioLiveCall Security &amp; Privacy Shield</span>
+    <div className="max-w-5xl mx-auto p-4 sm:p-8 space-y-6 w-full flex-1 text-[#0F172A] dark:text-slate-100">
+      {/* HEADER CARD */}
+      <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-lg space-y-5">
+        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+          <div className="space-y-2.5 max-w-3xl">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <BrandMark size="sm" alt="OrioLiveCall" />
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 border border-[#CBD5E1] dark:border-slate-700 text-[#0F172A] dark:text-slate-100 text-xs font-bold">
+                <FileText className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400" />
+                <span>{t.pageBadge}</span>
+              </span>
+              <span className="text-xs font-medium text-[#334155] dark:text-slate-300">
+                {t.lastUpdated}
+              </span>
+            </div>
+
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] dark:text-white tracking-tight">
+              {t.title}
+            </h1>
+            <p className="text-sm text-[#334155] dark:text-slate-300 leading-relaxed">
+              {t.subtitle}
+            </p>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-            {t.title}
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            {t.subtitle}
-          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 relative z-10 shrink-0">
-          <a
-            href="/assets/aistudio/privacy_google_free_account_32b46097.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-4 py-2.5 rounded-xl bg-emerald-600/25 border border-emerald-500/40 text-emerald-200 text-xs font-bold hover:bg-emerald-600/40 transition-all flex items-center gap-1.5 shadow-lg"
-          >
-            <ExternalLink className="w-4 h-4 text-emerald-300" />
-            <span>Google &amp; Free Account Privacy</span>
-          </a>
+        {/* TRUTHFUL CALL PRIVACY NOTICE BADGE */}
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-700/60 flex items-start sm:items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div className="space-y-0.5">
+            <div className="text-xs sm:text-sm font-extrabold text-[#0F172A] dark:text-emerald-200">
+              {t.callNoticeBadge}
+            </div>
+            <p className="text-xs text-[#334155] dark:text-emerald-100/90">
+              {isBn
+                ? 'কল বা ক্যামেরা প্রিভিউ চালু থাকলেই কেবল আপনার ডিভাইসের ক্যামেরা/মাইক ব্যবহৃত হয়; কোনো গোপন রেকর্ডিং চলে না।'
+                : 'Your device camera and microphone run only while you are actively in a call or preview; no hidden background recording runs.'}
+            </p>
+          </div>
         </div>
       </div>
 
-      {/* TOP NAVIGATION TABS */}
-      <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
+      {/* SECTION TABS */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#CBD5E1] dark:border-slate-800 pb-3">
         <button
-          onClick={() => setActiveTab('overview')}
-          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-            activeTab === 'overview'
-              ? 'bg-purple-600 text-white shadow-md'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900'
-          }`}
-        >
-          <Activity className="w-4 h-4" />
-          <span>Security Health &amp; Diagnostics</span>
-        </button>
-        <button
-          onClick={() => setActiveTab('widget')}
-          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-            activeTab === 'widget'
-              ? 'bg-purple-600 text-white shadow-md'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900'
-          }`}
-        >
-          <Sparkles className="w-4 h-4 text-amber-400" />
-          <span>Live Privacy Guardian Widget</span>
-        </button>
-        <button
-          onClick={() => setActiveTab('policies')}
-          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-            activeTab === 'policies'
-              ? 'bg-purple-600 text-white shadow-md'
-              : 'text-slate-400 hover:text-white hover:bg-slate-900'
+          type="button"
+          onClick={() => setActiveTab('policy')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            activeTab === 'policy'
+              ? 'bg-[#0F172A] dark:bg-indigo-600 text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 text-[#0F172A] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
           <FileText className="w-4 h-4" />
-          <span>Full Policy Documents</span>
+          <span>{t.tabPolicy}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('notice')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            activeTab === 'notice'
+              ? 'bg-[#0F172A] dark:bg-indigo-600 text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 text-[#0F172A] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <MicOff className="w-4 h-4" />
+          <span>{t.tabNotice}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('controls')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            activeTab === 'controls'
+              ? 'bg-[#0F172A] dark:bg-indigo-600 text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 text-[#0F172A] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Lock className="w-4 h-4" />
+          <span>{t.tabControls}</span>
         </button>
       </div>
 
-      {/* TAB 1: SECURITY HEALTH & REAL-TIME CONTROLS */}
-      {activeTab === 'overview' && (
+      {/* TAB 1: FULL TRANSPARENT PRIVACY POLICY */}
+      {activeTab === 'policy' && (
         <div className="space-y-6">
-          
-          {/* 4 Core Pillars Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            
-            {/* Pillar 1: 18+ Verification */}
-            <div className={`p-5 rounded-3xl border flex flex-col justify-between gap-3 ${
-              ageVerifyStatus?.verified
-                ? 'bg-emerald-950/20 border-emerald-500/40'
-                : 'bg-amber-950/20 border-amber-500/40'
-            }`}>
+          {/* DEDICATED NO SECRET RECORDING POLICY SECTION */}
+          <section className="p-6 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#CBD5E1] dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Video className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold text-[#0F172A] dark:text-white">
+                    {t.noRecordingHeading}
+                  </h2>
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
+                    {isBn
+                      ? 'ক্যামেরা ও মাইক্রোফোন অনুমতি কেবল আপনার স্পষ্ট সম্মতিতে চালু হয়'
+                      : 'Camera & Microphone hardware access is strictly user-initiated'}
+                  </p>
+                </div>
+              </div>
+              <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 text-[#0F172A] dark:text-emerald-200">
+                No Built-In Secret Recording
+              </span>
+            </div>
+
+            <ul className="space-y-2.5 text-sm text-[#334155] dark:text-slate-200 leading-relaxed">
+              {t.noRecordingPoints.map((point, idx) => (
+                <li key={idx} className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <span>{point}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          {/* WHAT DATA IS PROCESSED */}
+          <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* 1. Account & Profile Data */}
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <UserCheck className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-white">
+                  1. {isBn ? 'অ্যাকাউন্ট ও প্রোফাইল তথ্য' : 'Account & Profile Data'}
+                </h3>
+              </div>
+              <p className="text-xs sm:text-sm text-[#334155] dark:text-slate-300 leading-relaxed">
+                {isBn
+                  ? 'আমরা আপনার প্রদর্শিত নাম (username), স্বয়ংক্রিয় Profile ID, ঐচ্ছিক প্রোফাইল পছন্দ (দেশ, লিঙ্গ, বায়ো, অ্যাভাটার) এবং আপনি গুগল সাইন-ইন ব্যবহার করলে আপনার গুগল অ্যাকাউন্টের নাম ও ইমেইল প্রক্রিয়া করি।'
+                  : 'We process your chosen username/display name, generated Profile ID, optional profile preferences (country, gender, bio, avatar), and your Google display name/email/UID only when you sign in with Google.'}
+              </p>
+            </div>
+
+            {/* 2. Call & Messaging Metadata */}
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-[#0F172A] dark:bg-purple-600 text-white flex items-center justify-center shrink-0">
+                  <MessageSquare className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-white">
+                  2. {isBn ? 'কল ও মেসেজিং মেটাডেটা' : 'Call & Messaging Metadata'}
+                </h3>
+              </div>
+              <p className="text-xs sm:text-sm text-[#334155] dark:text-slate-300 leading-relaxed">
+                {isBn
+                  ? 'লাইভ কল ও মেসেজ যুক্ত করতে সকেট কানেকশন স্ট্যাটাস, কল আইডি, বেসিক সময়সূচি (timestamps), ব্লক তালিকা এবং ব্যবহারকারীর পাঠানো সেফটি রিপোর্ট প্রক্রিয়া করা হয়। আপনার পাঠানো রিংটোন পছন্দ শুধু সংশ্লিষ্ট ইনকামিং কলের সিগন্যালিংয়ে ব্যবহৃত হয়।'
+                  : 'To route calls and messages, we process real-time connection status, call session identifiers, basic timestamps, block lists, and safety/moderation reports you submit. Selected ringtone metadata (URL/title) is sent inside call invite signaling so your friend hears your chosen ringtone.'}
+              </p>
+            </div>
+
+            {/* 3. Local Storage Preferences */}
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-600 text-white flex items-center justify-center shrink-0">
+                  <Database className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-white">
+                  3. {isBn ? 'লোকাল স্টোরেজ ও সেশন পছন্দ' : 'Local Storage & Session Preferences'}
+                </h3>
+              </div>
+              <p className="text-xs sm:text-sm text-[#334155] dark:text-slate-300 leading-relaxed">
+                {isBn
+                  ? 'আপনার ব্রাউজারের localStorage এবং sessionStorage-এ থিম মোড (ডার্ক/লাইট), আপলোড করা ব্র্যান্ড লোগো (orio_brand_logo), কলার ও বন্ধুর রিংটোন/মিউজিক পছন্দ, ১৮+ সম্মতি এবং সক্রিয় কল সেশন রিকভারি অবস্থা সংরক্ষিত থাকে।'
+                  : 'Your browser stores preferences locally in localStorage and sessionStorage, including theme mode (orio_theme), uploaded brand logo (orio_brand_logo), friend/call ringtone & music choices, 18+ confirmation, and active call page recovery state so page switches do not drop your screen.'}
+              </p>
+            </div>
+
+            {/* 4. Advertising & Push Scripts */}
+            <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <Megaphone className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-white">
+                  4. {isBn ? 'বিজ্ঞাপন ও পুশ নোটিফিকেশন স্ক্রিপ্ট' : 'Advertising & Push Notification Scripts'}
+                </h3>
+              </div>
+              <p className="text-xs sm:text-sm text-[#334155] dark:text-slate-300 leading-relaxed">
+                {isBn
+                  ? 'বিনামূল্যে কলিং সেবা চালাতে এই ওয়েবসাইটে তৃতীয় পক্ষের Adsterra Smart Link (asiafilm.org — শুধুমাত্র কল আনলক প্রম্পট বা নির্দিষ্ট ১০ বার স্কিপ/নেক্সট করার পর) এবং Push Notification স্ক্রিপ্ট (5gvci.com, জোন z=12549053) ব্যবহার করা হয়। আপনার ব্রাউজার বা অ্যাড ব্লকার চাইলে এসব স্ক্রিপ্ট ব্লক করতে পারে—তবুও কল, রিংটোন ও ভিডিও কন্ট্রোল স্বাভাবিকভাবে কাজ করবে।'
+                  : 'To support free access, this site includes third-party Adsterra Smart Link placements (asiafilm.org, opened only via explicit user prompt or call-page skip threshold) and a Push Notification script (5gvci.com, zone z=12549053). Ad blockers or browser notification settings may block these third-party scripts; core calling, audio ringtones, and video controls continue working normally either way.'}
+              </p>
+            </div>
+          </section>
+
+          {/* USER RIGHTS, CONTROLS & CONTACT */}
+          <section className="p-6 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-sm space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#CBD5E1] dark:border-slate-800 pb-3">
+              <div className="space-y-0.5">
+                <h2 className="text-base sm:text-lg font-extrabold text-[#0F172A] dark:text-white">
+                  {isBn ? 'ব্যবহারকারীর অধিকার ও নিয়ন্ত্রণ' : 'Your Rights & Controls'}
+                </h2>
+                <p className="text-xs text-[#334155] dark:text-slate-300">
+                  {isBn
+                    ? 'আপনি যেকোনো সময় আপনার গোপনীয়তা ও ব্রাউজার ডেটা নিয়ন্ত্রণ করতে পারবেন'
+                    : 'You remain in control of your calls, block list, local preferences, and data'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('controls')}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                {isBn ? 'গোপনীয়তা টগল খুলুন' : 'Manage Visibility Controls'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs sm:text-sm text-[#334155] dark:text-slate-300">
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1.5">
+                <div className="font-extrabold text-[#0F172A] dark:text-white">
+                  {isBn ? 'কল শেষ করা ও ব্লক/রিপোর্ট করা' : 'End Calls, Block & Report Anytime'}
+                </div>
+                <p className="leading-relaxed">
+                  {isBn
+                    ? 'কল স্ক্রিনে End Call বা Back বাটনে ক্লিক করে তাৎক্ষণিক কল ও ক্যামেরা বন্ধ করতে পারবেন। অনাকাঙ্ক্ষিত ব্যবহারকারীকে সাথে সাথেই ব্লক বা রিপোর্ট করা যায়।'
+                    : 'End or decline any call immediately via End Call or Back, mute mic or disable camera anytime, and block or report abusive users directly from calls, messages, or profiles.'}
+                </p>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-2">
+                <div className="font-extrabold text-[#0F172A] dark:text-white flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-indigo-700 dark:text-indigo-400" />
+                  <span>{isBn ? 'অ্যাপ-ভিত্তিক নিরাপত্তা ও ডেটা নিয়ন্ত্রণ' : 'In-App Safety & Privacy Controls'}</span>
+                </div>
+                <p className="leading-relaxed">
+                  {isBn
+                    ? 'ব্যবহারকারীকে ব্লক করা, অপব্যবহারের রিপোর্ট পাঠানো, প্রোফাইলের দৃশ্যমানতা পরিবর্তন এবং ব্রাউজারের লোকাল ডেটা মুছে ফেলার সকল সুবিধা সরাসরি অ্যাপের ভেতর থেকেই ব্যবহার করা যায়।'
+                    : 'Safety reporting, instant user blocking, online visibility toggles, and clearing saved browser preferences are handled directly through the in-app controls on this platform.'}
+                </p>
+              </div>
+            </div>
+
+          {/* INTELLECTUAL PROPERTY & UNAUTHORIZED LINKING */}
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#CBD5E1] dark:border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-[#0F172A] dark:bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <Scale className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-white">
+                  {isBn
+                    ? 'বুদ্ধিবৃত্তিক সম্পত্তি ও অননুমোদিত লিংকিং নিষেধাজ্ঞা'
+                    : 'Intellectual Property & Unauthorized Linking'}
+                </h3>
+              </div>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200">
+                {isBn ? 'কঠোর নীতিমালা' : 'Strictly Enforced'}
+              </span>
+            </div>
+            <ul className="space-y-2 text-xs sm:text-sm text-[#334155] dark:text-slate-200 leading-relaxed list-disc pl-5">
+              <li>
+                {isBn
+                  ? 'OrioLiveCall-এর সমস্ত ডিজাইন, ইউজার ইন্টারফেস (UI) লেআউট, কাস্টম কোড, ব্র্যান্ডিং এবং লোগো সংরক্ষিত বুদ্ধিবৃত্তিক সম্পত্তি (Protected Intellectual Property)।'
+                  : 'All design, UI layout, custom code, branding, and logos of OrioLiveCall are protected intellectual property.'}
+              </li>
+              <li>
+                {isBn
+                  ? 'লিখিত অনুমতি ছাড়া এই ওয়েবসাইটের ডিজাইন, কোড বা অ্যাসেট কপি করা, ক্লোন করা, স্ক্র্যাপিং করা, পুনঃপ্রকাশ বা পুনঃবণ্টন করা সম্পূর্ণ নিষিদ্ধ।'
+                  : 'Copying, cloning, scraping, reproducing, or redistributing the website design, code, or assets without explicit written permission is strictly prohibited.'}
+              </li>
+              <li>
+                {isBn
+                  ? 'অনুমতি ছাড়া কোনো বহিরাগত ওয়েবসাইট বা অ্যাপ থেকে OrioLiveCall-এ অননুমোদিত লিংকিং, ফ্রেমিং (iframe) বা এম্বেডিং নিষিদ্ধ এবং এর ফলে সংশ্লিষ্ট সাইট বা অ্যাকাউন্ট ব্লক, অ্যাক্সেস সীমিতকরণ বা টেকডাউন পদক্ষেপ নেওয়া হতে পারে।'
+                  : 'Linking, framing, or embedding OrioLiveCall from unauthorized external websites or apps without permission is prohibited and may result in blocking, access restriction, or takedown action against the offending site or account.'}
+              </li>
+            </ul>
+          </div>
+
+            {/* CLEAR LOCAL DATA & COOKIE CONTROLS */}
+            <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-sm font-extrabold text-[#0F172A] dark:text-white">
+                  {isBn ? 'ব্রাউজার লোকাল ডেটা ও কুকি নিয়ন্ত্রণ' : 'Clear Local Browser Data & Reset Consent'}
+                </div>
+                <p className="text-xs text-[#334155] dark:text-slate-300">
+                  {isBn
+                    ? 'আপলোড করা লোগো, থিম, রিংটোন পছন্দ এবং কুকি সম্মতি আপনার ডিভাইস থেকে মুছে ফেলুন।'
+                    : 'Remove saved local preferences (uploaded brand logo, theme mode, friend ringtones, and cookie consent) from this browser.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={onResetCookies}
+                  className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-700 text-[#0F172A] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  {isBn ? 'কুকি পছন্দ রিসেট' : 'Reset Cookies'}
+                </button>
+                {!confirmClearLocal ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearLocal(true)}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{isBn ? 'লোকাল ডেটা মুছুন' : 'Clear Local Data'}</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleClearBrowserLocalData}
+                      className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      {isBn ? 'নিশ্চিত মুছুন' : 'Confirm Clear'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearLocal(false)}
+                      className="px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-[#CBD5E1] dark:border-slate-700 text-[#0F172A] dark:text-slate-200 text-xs font-bold cursor-pointer"
+                    >
+                      {isBn ? 'বাতিল' : 'Cancel'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: NO SECRET RECORDING & TECHNICAL MEDIA CHECK */}
+      {activeTab === 'notice' && (
+        <div className="space-y-6">
+          <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-sm space-y-5">
+            <div className="flex items-center justify-between flex-wrap gap-3 border-b border-[#CBD5E1] dark:border-slate-800 pb-4">
+              <div className="flex items-center gap-3">
+                <BrandMark size="md" alt="OrioLiveCall" />
+                <div>
+                  <h2 className="text-lg font-extrabold text-[#0F172A] dark:text-white">
+                    {t.noRecordingHeading}
+                  </h2>
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
+                    {t.callNoticeBadge}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRunDiagnostics}
+                disabled={diagnosticsRunning}
+                className="px-3.5 py-2 rounded-xl bg-[#0F172A] dark:bg-indigo-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${diagnosticsRunning ? 'animate-spin' : ''}`} />
+                <span>{diagnosticsRunning ? 'Checking...' : t.runCheck}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[#334155] dark:text-slate-400 font-semibold">Profile ID</div>
+                <div className="font-extrabold text-[#0F172A] dark:text-white font-mono text-sm">
+                  {userProfileId || 'Guest Session'}
+                </div>
+                <div className="text-[#334155] dark:text-slate-300">
+                  {isBn ? 'শুধুমাত্র সেশন ও কল রাউটিংয়ে ব্যবহৃত' : 'Used for in-app call & friend routing'}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[#334155] dark:text-slate-400 font-semibold">Browser WebRTC Support</div>
+                <div className="font-extrabold text-emerald-700 dark:text-emerald-400 text-sm">
+                  {diagnosticsResult.webrtc ? 'Available (Peer-to-Peer)' : 'Not Supported'}
+                </div>
+                <div className="text-[#334155] dark:text-slate-300">
+                  {isBn ? 'কল শেষ হলে ট্র্যাক সাথে সাথে বন্ধ হয়' : 'Media tracks stop immediately on call end'}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[#334155] dark:text-slate-400 font-semibold">Browser Storage &amp; Cookies</div>
+                <div className="font-extrabold text-[#0F172A] dark:text-indigo-300 text-sm">
+                  {diagnosticsResult.cookies ? 'Enabled' : 'Restricted'}
+                </div>
+                <div className="text-[#334155] dark:text-slate-300">
+                  {isBn ? 'থিম, লোগো ও রিংটোন পছন্দ রাখে' : 'Stores theme, logo & ringtone preferences'}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/50 flex items-start gap-2.5 text-xs text-[#0F172A] dark:text-amber-100 leading-relaxed">
+              <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                {isBn
+                  ? 'মনে রাখবেন: কোনো ওয়েবসাইট অন্য প্রান্তের ব্যক্তির ডিভাইসের স্ক্রিনশট বা এক্সটার্নাল রেকর্ডিং শতভাগ আটকাতে পারে না। তাই অনুগ্রহ করে ব্যক্তিগত বা সংবেদনশীল তথ্য শেয়ার করার আগে সতর্ক থাকুন এবং প্রয়োজনে ব্লক/রিপোর্ট ব্যবহার করুন।'
+                  : 'Honest note: While OrioLiveCall never records calls in the background and stops your camera/mic tracks immediately on call end, no browser app can prevent another participant from using external hardware or OS screen-capture on their own device. Please avoid sharing sensitive personal details during calls.'}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: PRIVACY & VISIBILITY CONTROLS */}
+      {activeTab === 'controls' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 flex flex-col justify-between gap-3">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="w-9 h-9 rounded-xl bg-purple-600/20 border border-purple-500/40 flex items-center justify-center font-bold text-xs text-purple-300">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-xs">
                     18+
                   </div>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    ageVerifyStatus?.verified ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
-                  }`}>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                      ageVerifyStatus?.verified
+                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
+                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border border-amber-300 dark:border-amber-700'
+                    }`}
+                  >
                     {ageVerifyStatus?.verified ? t.adult18Verified : t.adult18Unverified}
                   </span>
                 </div>
-                <h3 className="font-bold text-white text-sm">{t.adult18Title}</h3>
-                <p className="text-xs text-slate-400">{t.adult18Desc}</p>
+                <h3 className="font-extrabold text-[#0F172A] dark:text-white text-sm">{t.adult18Title}</h3>
+                <p className="text-xs text-[#334155] dark:text-slate-300">{t.adult18Desc}</p>
               </div>
               {!ageVerifyStatus?.verified && (
                 <button
+                  type="button"
                   onClick={onOpenAgeModal}
-                  className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition-all shadow"
+                  className="w-full py-2 rounded-xl bg-[#0F172A] dark:bg-amber-500 text-white dark:text-slate-950 font-bold text-xs transition-all cursor-pointer"
                 >
-                  Verify Adult 18+ Now
+                  {isBn ? '১৮+ নিশ্চিত করুন' : 'Confirm 18+ Status'}
                 </button>
               )}
             </div>
 
-            {/* Pillar 2: WebRTC Zero Recording */}
-            <div className="p-5 rounded-3xl bg-slate-900 border border-slate-800 flex flex-col justify-between gap-3">
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 flex flex-col justify-between gap-3">
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-600/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
-                    <Video className="w-4 h-4" />
-                  </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">
-                    DTLS/SRTP Active
-                  </span>
+                <div className="w-9 h-9 rounded-xl bg-purple-600 text-white flex items-center justify-center">
+                  <Cookie className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-white text-sm">{t.webrtcTitle}</h3>
-                <p className="text-xs text-slate-400">{t.webrtcDesc}</p>
-              </div>
-              <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-2 text-[11px] text-emerald-300">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span className="font-semibold">{t.webrtcStatus}</span>
-              </div>
-            </div>
-
-            {/* Pillar 3: Google Cookies */}
-            <div className="p-5 rounded-3xl bg-slate-900 border border-slate-800 flex flex-col justify-between gap-3">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="w-9 h-9 rounded-xl bg-purple-600/20 border border-purple-500/40 flex items-center justify-center text-purple-400">
-                    <Cookie className="w-4 h-4" />
-                  </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-600/20 text-purple-300">
-                    18+ Consented
-                  </span>
-                </div>
-                <h3 className="font-bold text-white text-sm">{t.cookiesTitle}</h3>
-                <p className="text-xs text-slate-400">{t.cookiesDesc}</p>
+                <h3 className="font-extrabold text-[#0F172A] dark:text-white text-sm">{t.cookiesTitle}</h3>
+                <p className="text-xs text-[#334155] dark:text-slate-300">{t.cookiesDesc}</p>
               </div>
               <button
+                type="button"
                 onClick={onResetCookies}
-                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-all border border-slate-700"
+                className="w-full py-2 rounded-xl bg-[#F8FAFC] dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-200 font-bold text-xs transition-all border border-[#CBD5E1] dark:border-slate-700 cursor-pointer"
               >
-                Reset Cookie Preferences
+                {isBn ? 'কুকি পছন্দ রিসেট করুন' : 'Reset Cookie Preferences'}
               </button>
             </div>
 
-            {/* Pillar 4: Profile ID & Privacy */}
-            <div className="p-5 rounded-3xl bg-slate-900 border border-slate-800 flex flex-col justify-between gap-3">
+            <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 flex flex-col justify-between gap-3">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
-                    <Lock className="w-4 h-4" />
+                  <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                    <Activity className="w-4 h-4" />
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-500/30">
-                    {userProfileId || 'ORI-100004'}
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold text-[#0F172A] dark:text-indigo-200 bg-slate-100 dark:bg-indigo-950/60 border border-[#CBD5E1] dark:border-indigo-700">
+                    {userProfileId || 'ORI-GUEST'}
                   </span>
                 </div>
-                <h3 className="font-bold text-white text-sm">{t.messagingTitle}</h3>
-                <p className="text-xs text-slate-400">{t.messagingDesc}</p>
+                <h3 className="font-extrabold text-[#0F172A] dark:text-white text-sm">{t.messagingTitle}</h3>
+                <p className="text-xs text-[#334155] dark:text-slate-300">{t.messagingDesc}</p>
               </div>
-              <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300">
+              <div className="p-2.5 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 text-xs text-[#0F172A] dark:text-slate-200">
                 <span>Gate: </span>
-                <span className="font-bold capitalize text-purple-300">{privacy.messagingPrivacy}</span>
+                <span className="font-extrabold capitalize text-indigo-700 dark:text-purple-300">
+                  {privacy.messagingPrivacy}
+                </span>
               </div>
             </div>
-
           </div>
 
-          {/* Real-Time Privacy Controls Panel */}
-          <div className="p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-5">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <h2 className="text-base font-bold text-white flex items-center gap-2">
-                <Lock className="w-4 h-4 text-purple-400" />
-                <span>Real-Time Privacy &amp; Visibility Controls (তাত্ক্ষণিক গোপনীয়তা সেটিংস)</span>
-              </h2>
-              <button
-                onClick={handleRunDiagnostics}
-                disabled={diagnosticsRunning}
-                className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-semibold text-purple-300 hover:text-white flex items-center gap-1.5"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${diagnosticsRunning ? 'animate-spin' : ''}`} />
-                <span>{diagnosticsRunning ? 'Testing...' : t.runCheck}</span>
-              </button>
-            </div>
+          <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-sm space-y-5">
+            <h2 className="text-base font-extrabold text-[#0F172A] dark:text-white flex items-center gap-2 border-b border-[#CBD5E1] dark:border-slate-800 pb-3">
+              <Lock className="w-4 h-4 text-indigo-700 dark:text-purple-400" />
+              <span>
+                {isBn ? 'তাৎক্ষণিক গোপনীয়তা ও দৃশ্যমানতা নিয়ন্ত্রণ' : 'Real-Time Privacy & Visibility Controls'}
+              </span>
+            </h2>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              
               {/* Toggle 1: Online Status */}
-              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800/80 flex items-center justify-between gap-3">
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <div className="font-bold text-white flex items-center gap-1.5">
-                    {privacy.showOnlineStatus ? <Eye className="w-3.5 h-3.5 text-emerald-400" /> : <EyeOff className="w-3.5 h-3.5 text-slate-400" />}
+                  <div className="font-extrabold text-[#0F172A] dark:text-white flex items-center gap-1.5">
+                    {privacy.showOnlineStatus ? (
+                      <Eye className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 text-[#334155] dark:text-slate-400" />
+                    )}
                     <span>{t.onlineStatusToggle}</span>
                   </div>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
                     {privacy.showOnlineStatus
-                      ? 'Friends can see when you are active on the site.'
-                      : 'Your online status is completely hidden (never shown).'}
+                      ? isBn
+                        ? 'বন্ধুরা আপনার অনলাইন স্ট্যাটাস দেখতে পাবে।'
+                        : 'Friends can see when you are active.'
+                      : isBn
+                        ? 'আপনার অনলাইন স্ট্যাটাস লুকানো আছে।'
+                        : 'Your online status is hidden.'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onUpdateExtendedPrivacy({ showOnlineStatus: !privacy.showOnlineStatus })}
-                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 ${privacy.showOnlineStatus ? 'bg-emerald-500' : 'bg-slate-700'}`}
+                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    privacy.showOnlineStatus ? 'bg-emerald-600' : 'bg-slate-400 dark:bg-slate-700'
+                  }`}
                 >
-                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${privacy.showOnlineStatus ? 'translate-x-6' : 'translate-x-0'}`} />
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                      privacy.showOnlineStatus ? 'translate-x-6' : 'translate-x-0'
+                    }`}
+                  />
                 </button>
               </div>
 
               {/* Toggle 2: Show in Global Friends */}
-              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800/80 flex items-center justify-between gap-3">
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <div className="font-bold text-white flex items-center gap-1.5">
-                    <Users className="w-3.5 h-3.5 text-purple-400" />
+                  <div className="font-extrabold text-[#0F172A] dark:text-white flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-indigo-700 dark:text-purple-400" />
                     <span>{t.directoryToggle}</span>
                   </div>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
                     {privacy.showInGlobalFriends
-                      ? 'Your public profile appears in Global Friends discovery search.'
-                      : 'You are unlisted from public discovery search.'}
+                      ? isBn
+                        ? 'গ্লোবাল ফ্রেন্ডস তালিকায় আপনার প্রোফাইল দেখাবে।'
+                        : 'Your profile appears in Global Friends discovery.'
+                      : isBn
+                        ? 'পাবলিক ডিরেক্টরি থেকে আপনার প্রোফাইল লুকানো আছে।'
+                        : 'Your profile is unlisted from public discovery.'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onUpdateExtendedPrivacy({ showInGlobalFriends: !privacy.showInGlobalFriends })}
-                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 ${privacy.showInGlobalFriends ? 'bg-purple-600' : 'bg-slate-700'}`}
+                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    privacy.showInGlobalFriends ? 'bg-indigo-600' : 'bg-slate-400 dark:bg-slate-700'
+                  }`}
                 >
-                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${privacy.showInGlobalFriends ? 'translate-x-6' : 'translate-x-0'}`} />
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                      privacy.showInGlobalFriends ? 'translate-x-6' : 'translate-x-0'
+                    }`}
+                  />
                 </button>
               </div>
 
               {/* Toggle 3: Allow Friend Requests */}
-              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800/80 flex items-center justify-between gap-3">
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <div className="font-bold text-white flex items-center gap-1.5">
-                    <UserCheck className="w-3.5 h-3.5 text-indigo-400" />
+                  <div className="font-extrabold text-[#0F172A] dark:text-white flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400" />
                     <span>{t.requestsToggle}</span>
                   </div>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
                     {privacy.allowFriendRequests
-                      ? 'Eligible verified members can send you friend requests.'
-                      : 'Incoming friend requests are disabled.'}
+                      ? isBn
+                        ? 'সদস্যরা আপনাকে ফ্রেন্ড রিকোয়েস্ট পাঠাতে পারবে।'
+                        : 'Members can send you friend requests.'
+                      : isBn
+                        ? 'নতুন ফ্রেন্ড রিকোয়েস্ট বন্ধ আছে।'
+                        : 'Incoming friend requests are disabled.'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onUpdateExtendedPrivacy({ allowFriendRequests: !privacy.allowFriendRequests })}
-                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 ${privacy.allowFriendRequests ? 'bg-indigo-600' : 'bg-slate-700'}`}
+                  className={`w-12 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${
+                    privacy.allowFriendRequests ? 'bg-indigo-600' : 'bg-slate-400 dark:bg-slate-700'
+                  }`}
                 >
-                  <div className={`w-5 h-5 rounded-full bg-white transition-transform ${privacy.allowFriendRequests ? 'translate-x-6' : 'translate-x-0'}`} />
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                      privacy.allowFriendRequests ? 'translate-x-6' : 'translate-x-0'
+                    }`}
+                  />
                 </button>
               </div>
 
               {/* Selector: Messaging Privacy */}
-              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800/80 space-y-2">
-                <div className="font-bold text-white flex items-center gap-1.5">
-                  <MessageSquare className="w-3.5 h-3.5 text-purple-400" />
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-2">
+                <div className="font-extrabold text-[#0F172A] dark:text-white flex items-center gap-1.5">
+                  <MessageSquare className="w-3.5 h-3.5 text-indigo-700 dark:text-purple-400" />
                   <span>{t.messagingPrivacyLabel}</span>
                 </div>
                 <select
                   value={privacy.messagingPrivacy}
                   onChange={(e) => onUpdateExtendedPrivacy({ messagingPrivacy: e.target.value as any })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs font-semibold focus:outline-none focus:border-purple-500"
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-700 text-[#0F172A] dark:text-white text-xs font-semibold focus:outline-none focus:border-indigo-600"
                 >
                   <option value="friends">Global Friends Only (সরাসরি বন্ধুরা)</option>
                   <option value="followers">Followers &amp; Connections (ফলোয়ার্স)</option>
@@ -397,115 +782,10 @@ export const SecurityAndPrivacyView: React.FC<SecurityAndPrivacyViewProps> = ({
                   <option value="nobody">Nobody (মেসেজ সম্পূর্ণ বন্ধ)</option>
                 </select>
               </div>
-
             </div>
           </div>
         </div>
       )}
-
-      {/* TAB 2: INTERACTIVE PRIVACY GUARDIAN WIDGET ("GIGET") */}
-      {activeTab === 'widget' && (
-        <div className="p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-purple-500/40 shadow-2xl space-y-6">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-            <div>
-              <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-purple-400" />
-                <span>{t.guardianWidget}</span>
-              </h2>
-              <p className="text-xs text-slate-400 mt-1">{t.widgetDesc}</p>
-            </div>
-          </div>
-
-          {/* Embedded Widget Preview Frame */}
-          <div className="p-6 rounded-3xl bg-slate-950 border border-purple-500/30 space-y-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#05060f] border border-purple-500/40 overflow-hidden shrink-0">
-                  <img
-                    src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-                    alt="OrioLiveCall"
-                    className="w-full h-full object-cover translate-x-[70%] scale-[2.65]"
-                  />
-                </div>
-                <div>
-                  <div className="font-bold text-white text-sm">OrioLiveCall Verified Safety Shield</div>
-                  <div className="text-[11px] text-purple-300">Adult 18+ Certified · WebRTC Zero-Recording Standard</div>
-                </div>
-              </div>
-              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                ACTIVE SHIELD
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-              <div className="p-3 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                <div className="text-slate-400 text-[11px]">Caller Identity</div>
-                <div className="font-bold text-white">{userProfileId || 'ORI-100004'}</div>
-                <div className="text-[10px] text-emerald-400">Verified ID Protected</div>
-              </div>
-              <div className="p-3 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                <div className="text-slate-400 text-[11px]">Media Stream</div>
-                <div className="font-bold text-emerald-400">Zero Recording</div>
-                <div className="text-[10px] text-slate-400">Encrypted P2P</div>
-              </div>
-              <div className="p-3 rounded-2xl bg-slate-900 border border-slate-800 space-y-1">
-                <div className="text-slate-400 text-[11px]">Database Cloud</div>
-                <div className="font-bold text-purple-300">Firebase Zero-Trust</div>
-                <div className="text-[10px] text-slate-400">ESLint-Validated Rules</div>
-              </div>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-300 leading-relaxed">
-              ✓ This interactive widget guarantees caller privacy across the entire platform. No personal phone numbers, physical addresses, or raw ID digits are ever stored in plain text or disclosed to third parties.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: COMPLETE POLICY DOCUMENTS (BILINGUAL) */}
-      {activeTab === 'policies' && (
-        <div className="space-y-6">
-          <div className="p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-6">
-            <h2 className="text-lg font-bold text-white border-b border-slate-800 pb-3 flex items-center gap-2">
-              <FileText className="w-5 h-5 text-purple-400" />
-              <span>Full Policy Disclaimers &amp; Guidelines (আইনি ও নিরাপত্তা শর্তাবলী)</span>
-            </h2>
-
-            <div className="space-y-6 text-xs sm:text-sm text-slate-300 leading-relaxed">
-              <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-                <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-purple-400"></span>
-                  <span>1. 18+ Strict Adult Eligibility Policy (১৮+ বয়স সংক্রান্ত নীতিমালা)</span>
-                </h3>
-                <p>
-                  OrioLiveCall operates exclusively as an adult platform for users aged 18 and older. Users confirm 18+ eligibility directly via a clear confirmation tickmark before accessing live video or Google sign-in features.
-                </p>
-              </div>
-
-              <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-                <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                  <span>2. Peer-to-Peer WebRTC Zero Video Recording Guarantee (জিরো রেকর্ডিং নিশ্চয়তা)</span>
-                </h3>
-                <p>
-                  All random 1-to-1 video connections are negotiated directly between peer browsers via WebRTC with DTLS/SRTP encryption. OrioLiveCall servers do not inspect, intercept, record, or retain any video or audio stream data.
-                </p>
-              </div>
-
-              <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-                <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-amber-400"></span>
-                  <span>3. Google Cookies, Firestore Zero-Trust Rules &amp; Data Rights (ডেটা অধিকার ও কুকিজ)</span>
-                </h3>
-                <p>
-                  Google Firebase Authentication and Firestore enforce zero-trust security rules. You have the right at any time to export your data, change your messaging privacy settings, block or unblock users, and request account deletion.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
     </div>
   );
 };

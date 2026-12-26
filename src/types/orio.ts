@@ -254,7 +254,6 @@ export type PromotionTargetTab =
   | 'chat'
   | 'friends'
   | 'videos'
-  | 'live'
   | 'creators'
   | 'subscriptions'
   | 'payment-methods'
@@ -363,6 +362,8 @@ export interface GlobalCommunityMessage {
   reactions: Record<string, string[]>;
   replyCount: number;
   deleted?: boolean;
+  forwarded?: boolean;
+  textStyle?: 'normal' | 'bold' | 'italic' | 'mono';
   createdAt: string;
   updatedAt: string;
   deliveryState?: MessageDeliveryState;
@@ -374,6 +375,8 @@ export interface CommunityMessageReply {
   clientMsgId: string;
   parentType: 'global' | 'group';
   parentMessageId: string;
+  parentReplyId?: string;
+  replyToReplyAuthor?: string;
   groupId?: string;
   replyPreview?: string;
   authorUid: string;

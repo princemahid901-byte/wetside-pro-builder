@@ -695,7 +695,7 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleRespondRequest(req.id, 'cancel')}
-                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600/30 text-slate-200 hover:text-rose-200 text-xs font-bold shrink-0"
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-rose-600 text-slate-800 dark:text-slate-200 hover:text-white text-xs font-bold shrink-0 transition-colors"
                     >
                       Cancel
                     </button>
@@ -728,7 +728,7 @@ export const GlobalFriendsView: React.FC<GlobalFriendsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handleToggleBlock(blockedId, false)}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-emerald-600/30 text-slate-200 hover:text-emerald-200 font-bold"
+                    className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-emerald-600 text-slate-800 dark:text-slate-200 hover:text-white font-bold transition-colors"
                   >
                     Unblock
                   </button>

@@ -3,10 +3,6 @@ import {
   Video,
   Bot,
   Play,
-  Pause,
-  Volume2,
-  VolumeX,
-  Radio,
   ShieldCheck,
   Search,
   Users,
@@ -24,6 +20,7 @@ import {
 import { Language, PromotionsConfig } from '../types/orio';
 import { ReferenceLoginScreen, ReferenceLoginStartPayload } from './ReferenceLoginScreen';
 import type { FirebaseUser } from '../firebase';
+import { BrandMark } from './BrandMark';
 
 interface HomepageShowcaseSectionProps {
   lang: Language;
@@ -68,7 +65,8 @@ function isVideoAsset(url: string): boolean {
 }
 
 const FALLBACK_STILL = '/assets/aistudio/preview_livecall_16x9.jpg';
-const LOGO_ASSET = '/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg';
+const HERO_BG_VIDEO = '/assets/aistudio/Couple_walking_in_water_c9941f30_23726284.mp4';
+const HERO_BG_POSTER = '/assets/aistudio/sunset_ocean_poster.jpg';
 
 export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = ({
   lang,
@@ -100,15 +98,16 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
   showToast,
 }) => {
   const [homeSection, setHomeSection] = useState<HomeSubSection>('overview');
-  const [previewPlaying, setPreviewPlaying] = useState<boolean>(promotions.preview.autoplay);
-  const [previewMuted, setPreviewMuted] = useState<boolean>(true);
   const [previewImgError, setPreviewImgError] = useState<boolean>(false);
+  const [bgVideoReady, setBgVideoReady] = useState<boolean>(false);
+  const [bgVideoError, setBgVideoError] = useState<boolean>(false);
   const [previewChatInput, setPreviewChatInput] = useState<string>('');
   const [previewMessages, setPreviewMessages] = useState<Array<{ id: string; sender: string; text: string; time: string; mine?: boolean }>>([
     { id: 'pm-1', sender: 'Sophia (Tokyo)', text: 'Hey! Join live HD call or say hi here.', time: 'Now' },
     { id: 'pm-2', sender: 'Liam (London)', text: '5+ global video room is open & free!', time: '1m' },
   ]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const handleSendPreviewMessage = (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,38 +130,33 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
     setPreviewImgError(false);
   }, [promotions.preview.mediaUrl, promotions.preview.posterUrl]);
 
+  // Enforce permanent zero sound on the full-screen sunset ocean background video
+  useEffect(() => {
+    const bgVid = bgVideoRef.current;
+    if (!bgVid) return;
+    bgVid.muted = true;
+    bgVid.defaultMuted = true;
+    bgVid.volume = 0;
+    bgVid.play().catch(() => {});
+  }, [bgVideoError]);
+
+  // Enforce permanent zero sound & continuous playback on the side preview video
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
-    if (previewPlaying) {
-      vid.play().catch(() => {});
-    } else {
-      vid.pause();
-    }
-  }, [previewPlaying, promotions.preview.mediaUrl]);
+    vid.muted = true;
+    vid.defaultMuted = true;
+    vid.volume = 0;
+    vid.play().catch(() => {});
+  }, [promotions.preview.mediaUrl, previewImgError]);
 
-  const handleTogglePreviewPlay = () => {
-    const vid = videoRef.current;
-    if (vid) {
-      if (vid.paused) {
-        vid.play().catch(() => {});
-        setPreviewPlaying(true);
-      } else {
-        vid.pause();
-        setPreviewPlaying(false);
-      }
-    } else {
-      setPreviewPlaying((p) => !p);
+  const handleEnforceBgSilence = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const vid = e.currentTarget;
+    if (!vid.muted || vid.volume !== 0) {
+      vid.muted = true;
+      vid.defaultMuted = true;
+      vid.volume = 0;
     }
-  };
-
-  const handleTogglePreviewMute = () => {
-    const vid = videoRef.current;
-    const nextMuted = !previewMuted;
-    if (vid) {
-      vid.muted = nextMuted;
-    }
-    setPreviewMuted(nextMuted);
   };
 
   const handleTargetJump = (tab: string) => {
@@ -176,45 +170,68 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
   const sectionTabs: Array<{ id: HomeSubSection; num: string; label: string }> = [
     { id: 'overview', num: '01', label: 'Platform Overview' },
     { id: 'creators', num: '02', label: 'Global Friends & Profile IDs' },
-    { id: 'streaming', num: '03', label: 'Free Videos & Live Rooms' },
+    { id: 'streaming', num: '03', label: 'Free Videos' },
     { id: 'privacy', num: '04', label: 'Privacy & Google Cookies' },
   ];
 
   const previewIsVideo = isVideoAsset(promotions.preview.mediaUrl);
 
   return (
-    <div className="relative overflow-hidden w-full flex-1">
-      {/* Subtle atmospheric glow placed strictly behind content (pointer-events-none) */}
+    <div className="keep-dark relative overflow-hidden w-full flex-1">
+      {/* Full-Screen Cinematic Sunset Ocean Walking Background (Silent, Responsive, No Borders/Controls) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-28 right-0 w-[520px] h-[520px] rounded-full bg-purple-600/10 blur-3xl -z-10"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute top-40 -left-24 w-[420px] h-[420px] rounded-full bg-blue-600/10 blur-3xl -z-10"
-      />
+        className="pointer-events-none fixed inset-0 z-0 w-full h-screen min-h-full overflow-hidden bg-[#04081a] border-0"
+      >
+        {/* Instant poster backdrop while video buffers smoothly */}
+        <img
+          src={HERO_BG_POSTER}
+          alt=""
+          decoding="async"
+          className="absolute inset-0 w-full h-screen min-h-full object-cover object-center border-0"
+        />
+        {!bgVideoError && (
+          <video
+            ref={bgVideoRef}
+            src={HERO_BG_VIDEO}
+            poster={HERO_BG_POSTER}
+            autoPlay
+            muted
+            loop
+            playsInline
+            controls={false}
+            disablePictureInPicture
+            preload="auto"
+            onLoadedData={() => setBgVideoReady(true)}
+            onCanPlay={() => setBgVideoReady(true)}
+            onError={() => setBgVideoError(true)}
+            onVolumeChange={handleEnforceBgSilence}
+            onPlay={handleEnforceBgSilence}
+            className={`absolute inset-0 w-full h-screen min-h-full object-cover object-center border-0 outline-none transition-opacity duration-700 ease-out brightness-[0.86] contrast-[1.08] saturate-[1.12] ${
+              bgVideoReady ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+        {/* Deep dark navy cinematic overlay for clear text/button/nav readability */}
+        <div className="absolute inset-0 bg-[#050b1f]/45" />
+        <div className="absolute inset-0 bg-gradient-to-b from-[#04081a]/78 via-[#070f2b]/38 to-[#040818]/86" />
+        {/* Subtle warm sunset glow blending harmoniously over the ocean horizon */}
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_42%,rgba(255,140,66,0.18)_0%,rgba(244,63,94,0.08)_32%,rgba(4,8,26,0.58)_78%)]" />
+      </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 space-y-8">
+      <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 space-y-8">
         {/* TOP BRAND STRIP & QUICK PLATFORM NAVIGATION */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-white/[0.08]">
           <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl overflow-hidden bg-[#05060f] border border-purple-500/40 shadow-lg shadow-purple-600/25 shrink-0">
-              <img
-                src={LOGO_ASSET}
-                alt="OrioLiveCall Logo"
-                loading="eager"
-                decoding="async"
-                className="w-[58px] h-[51px] -mt-[3px] mb-[1px] -ml-[9px] mr-0 pt-[1px] pr-[1px] pb-0 pl-[3px] max-w-none object-cover translate-x-[70%] scale-[2.65] [border-style:groove] [border-width:-7px] [border-radius:-9px]"
-              />
-            </div>
+            <BrandMark size="lg" alt="OrioLiveCall" />
             <div>
-              <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">
+              <h1 className="text-xl sm:text-2xl font-bold font-['Outfit','Plus_Jakarta_Sans',sans-serif] text-white tracking-tight [text-wrap:balance]">
                 OrioLiveCall ·{' '}
-                <span className="bg-gradient-to-r from-pink-400 via-purple-400 to-blue-400 bg-clip-text text-transparent">
+                <span className="bg-gradient-to-r from-violet-300 via-fuchsia-200 to-indigo-300 bg-clip-text text-transparent">
                   Meet the World. Talk Beyond Borders.
                 </span>
               </h1>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-300/80">
                 100% Free Global Video Calling &amp; Live Messaging — No signup, no subscriptions, and no payment system.
               </p>
             </div>
@@ -264,14 +281,6 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               <Play className="w-3.5 h-3.5 text-purple-400 shrink-0" />
               <span>Videos</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('live')}
-              className="px-3 py-2.5 rounded-xl bg-rose-600/20 border border-rose-500/40 text-rose-200 font-semibold text-xs hover:bg-rose-600/30 transition-all flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Radio className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              <span>Live Rooms</span>
-            </button>
           </div>
         </div>
 
@@ -304,44 +313,16 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
 
           {/* RIGHT (SIDE-BY-SIDE): LIVE CALL VIDEO PREVIEW + LIVE MESSAGING PREVIEW + COOKIE CONSENT */}
           <div className="xl:col-span-5 w-full space-y-4">
-            <div className="rounded-3xl bg-slate-900/95 border border-purple-500/40 shadow-2xl shadow-purple-950/50 overflow-hidden">
+            <div className="rounded-3xl bg-[#0a0d1c]/68 backdrop-blur-xl border border-white/[0.12] shadow-[0_24px_60px_-18px_rgba(0,0,0,0.8)] overflow-hidden">
               {/* Preview Header */}
-              <div className="px-4 py-2.5 bg-slate-950/90 border-b border-slate-800/80 flex items-center justify-between gap-2">
+              <div className="px-4 py-2.5 bg-[#05060f]/75 backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <img
-                    src={LOGO_ASSET}
-                    alt="OrioLiveCall Brand Mark"
-                    loading="lazy"
-                    decoding="async"
-                    className="w-6 h-6 rounded-md object-cover border border-purple-500/40 shrink-0"
-                  />
+                  <BrandMark size="xs" alt="OrioLiveCall" eager={false} className="!w-6 !h-6 !rounded-md" />
                   <span className="text-xs font-bold text-white truncate">
                     Live Call Video &amp; Messaging Preview
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {previewIsVideo && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleTogglePreviewPlay}
-                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-                        aria-label={previewPlaying ? 'Pause website preview' : 'Play website preview'}
-                        title={previewPlaying ? 'Pause preview' : 'Play preview'}
-                      >
-                        {previewPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleTogglePreviewMute}
-                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
-                        aria-label={previewMuted ? 'Unmute preview audio' : 'Mute preview audio'}
-                        title={previewMuted ? 'Unmute preview audio' : 'Mute preview audio'}
-                      >
-                        {previewMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                      </button>
-                    </>
-                  )}
                   {isAdmin && (
                     <button
                       type="button"
@@ -354,20 +335,24 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                 </div>
               </div>
 
-              {/* 16:9 Live Video Call Preview Stage */}
-              <div className="relative aspect-video w-full bg-[#070914] overflow-hidden">
+              {/* 16:9 Side Live Video Preview Stage (Always Silent, Continuous Loop, No Controls) */}
+              <div className="relative aspect-video w-full bg-transparent overflow-hidden">
                 {previewIsVideo && !previewImgError ? (
                   <video
                     ref={videoRef}
                     src={promotions.preview.mediaUrl}
                     poster={promotions.preview.posterUrl || FALLBACK_STILL}
-                    autoPlay={promotions.preview.autoplay}
-                    muted={previewMuted}
+                    autoPlay
+                    muted
                     loop
                     playsInline
-                    preload="metadata"
+                    controls={false}
+                    disablePictureInPicture
+                    preload="auto"
+                    onVolumeChange={handleEnforceBgSilence}
+                    onPlay={handleEnforceBgSilence}
                     onError={() => setPreviewImgError(true)}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover animate-antigravity-preview"
                   />
                 ) : !previewImgError ? (
                   <img
@@ -377,22 +362,16 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                     decoding="async"
                     referrerPolicy="no-referrer"
                     onError={() => setPreviewImgError(true)}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover animate-antigravity-preview"
                   />
                 ) : (
                   <div className="w-full h-full bg-gradient-to-br from-[#0c0f24] via-purple-950/60 to-slate-950 flex flex-col items-center justify-center p-6 text-center gap-3">
-                    <img
-                      src={LOGO_ASSET}
-                      alt="OrioLiveCall"
-                      loading="lazy"
-                      decoding="async"
-                      className="w-16 h-16 rounded-2xl object-cover border border-purple-500/50"
-                    />
+                    <BrandMark size="xl" alt="OrioLiveCall" eager={false} className="!w-16 !h-16 !rounded-2xl" />
                     <div className="text-sm font-bold text-white">OrioLiveCall · 16:9 Call Video Preview</div>
                   </div>
                 )}
 
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/90 via-transparent to-slate-950/35" />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/65 via-transparent to-slate-950/20" />
 
                 {/* Top Call Preview HUD */}
                 <div className="pointer-events-none absolute top-3 left-3 right-3 flex items-center justify-between gap-2">
@@ -409,8 +388,8 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
 
                 {/* Bottom Quick Video Launch Bar */}
                 <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-                  <p className="text-[11px] text-slate-200 font-medium line-clamp-1 flex-1 drop-shadow">
-                    {promotions.preview.headline}
+                  <p className="text-[11px] text-slate-100 font-semibold line-clamp-1 flex-1 drop-shadow">
+                    {promotions.preview.headline || 'Studio-Grade Global Video Conversations'}
                   </p>
                   <button
                     type="button"
@@ -423,8 +402,40 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                 </div>
               </div>
 
+              {/* Premium Quality-Based Description */}
+              <div className="px-4 py-3.5 bg-gradient-to-b from-slate-950/65 to-[#080a16]/72 backdrop-blur-sm border-t border-purple-500/20 space-y-3">
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-purple-300">
+                    Premium Video Experience · লাইভ কোয়ালিটি
+                  </div>
+                  <h3 className="text-sm font-extrabold text-white tracking-tight">
+                    Studio-Grade Global Video Conversations
+                  </h3>
+                  <p className="text-[11.5px] leading-relaxed text-slate-300">
+                    Connect face-to-face worldwide in adaptive HD clarity with ultra-low latency, encrypted peer-to-peer WebRTC streams, instant country matching, and seamless live messaging — completely free and built for real conversations.
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-slate-400">
+                    আল্ট্রা-লো লেটেন্সি HD ভিডিও, নিরাপদ এনক্রিপ্টেড WebRTC কানেকশন ও লাইভ মেসেজিংয়ের সাথে বিশ্বজুড়ে সরাসরি যুক্ত হোন — সম্পূর্ণ ফ্রি ও প্রাইভেট।
+                  </p>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-slate-800/80">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-white">Adaptive HD</div>
+                    <div className="text-[10px] text-slate-400 truncate">Low-latency video</div>
+                  </div>
+                  <div className="min-w-0 border-l border-slate-800/80 pl-2">
+                    <div className="text-[11px] font-bold text-emerald-300">Encrypted P2P</div>
+                    <div className="text-[10px] text-slate-400 truncate">Zero call recording</div>
+                  </div>
+                  <div className="min-w-0 border-l border-slate-800/80 pl-2">
+                    <div className="text-[11px] font-bold text-pink-300">65+ Countries</div>
+                    <div className="text-[10px] text-slate-400 truncate">Live flag matching</div>
+                  </div>
+                </div>
+              </div>
+
               {/* LIVE MESSAGING PREVIEW PANEL (RIGHT UNDER CALL VIDEO PREVIEW) */}
-              <div className="p-3.5 bg-slate-950/95 border-t border-slate-800 space-y-2.5">
+              <div className="p-3.5 bg-slate-950/68 backdrop-blur-sm border-t border-slate-800/70 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                     <MessageSquare className="w-3.5 h-3.5 text-pink-400" />
@@ -486,8 +497,8 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               aria-label="Google Cookies Consent and Privacy Under Preview"
               className={`rounded-2xl border p-4 transition-all ${
                 cookieConsentStatus === 'accepted'
-                  ? 'bg-emerald-950/30 border-emerald-500/40'
-                  : 'bg-slate-900/95 border-purple-500/50 shadow-lg shadow-purple-950/40'
+                  ? 'bg-emerald-950/30 backdrop-blur-md border-emerald-500/40'
+                  : 'bg-slate-900/68 backdrop-blur-md border-purple-500/50 shadow-lg shadow-purple-950/40'
               }`}
             >
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -580,7 +591,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
         {/* HOMEPAGE PRIVACY POLICY, GOOGLE COOKIES & CONSENT SECTION (ALWAYS VISIBLE ON HOME PAGE) */}
         <section
           aria-label="Homepage Privacy Policy and Google Cookies Consent"
-          className="rounded-3xl bg-slate-900/95 border border-slate-800 p-6 sm:p-8 space-y-6 shadow-xl"
+          className="rounded-3xl bg-slate-900/65 backdrop-blur-md border border-slate-800/80 p-6 sm:p-8 space-y-6 shadow-xl"
         >
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
             <div className="space-y-1">
@@ -605,7 +616,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-            <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+            <div className="p-5 rounded-2xl bg-slate-950/62 backdrop-blur-sm border border-slate-800/80 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-bold text-white text-sm">
                   <Cookie className="w-4 h-4 text-purple-400" />
@@ -679,7 +690,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
+            <div className="p-5 rounded-2xl bg-slate-950/62 backdrop-blur-sm border border-slate-800/80 space-y-2">
               <div className="flex items-center gap-2 font-bold text-white text-sm">
                 <Lock className="w-4 h-4 text-emerald-400" />
                 <span>Zero-Recording P2P Calls</span>
@@ -697,7 +708,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
               </button>
             </div>
 
-            <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
+            <div className="p-5 rounded-2xl bg-slate-950/62 backdrop-blur-sm border border-slate-800/80 space-y-2">
               <div className="flex items-center gap-2 font-bold text-white text-sm">
                 <ShieldCheck className="w-4 h-4 text-blue-400" />
                 <span>100% Free — No Payment System</span>
@@ -749,7 +760,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
 
           {homeSection === 'overview' && (
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              <div className="md:col-span-12 p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
+              <div className="md:col-span-12 p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 space-y-3">
                 <div className="text-xs font-bold text-purple-400 uppercase tracking-wider">01 · Real-Time Video Engine</div>
                 <h2 className="text-xl font-bold text-white">Adaptive WebRTC Calls with Live Stability Signal</h2>
                 <p className="text-xs text-slate-400 leading-relaxed">
@@ -769,7 +780,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
 
           {homeSection === 'creators' && (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 space-y-2">
                 <Search className="w-5 h-5 text-purple-400" />
                 <h3 className="text-base font-bold text-white">Search by Profile ID or Name</h3>
                 <p className="text-xs text-slate-400">Look up profiles instantly with unique IDs like ORI-100001 and share direct profile links.</p>
@@ -778,7 +789,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 space-y-2">
                 <Users className="w-5 h-5 text-emerald-400" />
                 <h3 className="text-base font-bold text-white">Free Global Friends</h3>
                 <p className="text-xs text-slate-400">Send friend requests, filter by country, and control who can see your online status.</p>
@@ -787,7 +798,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 space-y-2">
                 <ShieldCheck className="w-5 h-5 text-blue-400" />
                 <h3 className="text-base font-bold text-white">Private Live Messaging</h3>
                 <p className="text-xs text-slate-400">Message friends directly or keep unknown senders routed to your Message Requests inbox.</p>
@@ -800,8 +811,8 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
           )}
 
           {homeSection === 'streaming' && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-4">
+            <div className="grid grid-cols-1 gap-4">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 flex flex-col justify-between gap-4">
                 <div className="space-y-2">
                   <div className="text-xs font-bold text-purple-400 uppercase tracking-wider">Free Public Discovery</div>
                   <h3 className="text-lg font-bold text-white">Search Videos, Save History &amp; Watch Free</h3>
@@ -811,22 +822,12 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                   Browse Video Library
                 </button>
               </div>
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-col justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="text-xs font-bold text-rose-400 uppercase tracking-wider">Free Community Live</div>
-                  <h3 className="text-lg font-bold text-white">Moderated Free Live Rooms</h3>
-                  <p className="text-xs text-slate-400">Join open free public live rooms and interactive moderated chat with zero charges or ticket fees.</p>
-                </div>
-                <button type="button" onClick={() => onNavigateTab('live')} className="px-4 py-2 rounded-xl bg-rose-600/20 border border-rose-500/40 text-rose-200 text-xs font-bold self-start hover:bg-rose-600/30">
-                  Enter Live Rooms
-                </button>
-              </div>
             </div>
           )}
 
           {homeSection === 'privacy' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-4">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 flex items-start gap-4">
                 <ShieldCheck className="w-6 h-6 text-emerald-400 shrink-0 mt-0.5" />
                 <div className="space-y-1.5">
                   <h3 className="text-base font-bold text-white">18+ Strict Compliance &amp; Moderation</h3>
@@ -839,7 +840,7 @@ export const HomepageShowcaseSection: React.FC<HomepageShowcaseSectionProps> = (
                   </button>
                 </div>
               </div>
-              <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-4">
+              <div className="p-6 rounded-2xl bg-slate-900/62 backdrop-blur-md border border-slate-800/80 flex items-start gap-4">
                 <Cookie className="w-6 h-6 text-purple-400 shrink-0 mt-0.5" />
                 <div className="space-y-1.5">
                   <h3 className="text-base font-bold text-white">Google Cookies &amp; Privacy Center</h3>

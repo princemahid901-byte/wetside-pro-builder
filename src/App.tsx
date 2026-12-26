@@ -10,10 +10,11 @@ import {
   Heart, Users, HelpCircle, FileText, ChevronDown, RefreshCw,
   Maximize, Minimize, MessageSquare, Volume2, VolumeX, Wallet, Send,
   ArrowDownLeft, RefreshCcw, X, Calendar,
-  Wand2, Flame, Share2, MessageCircle, Plus, Camera, Radio,
+  Wand2, Flame, Share2, MessageCircle, Plus, Camera,
   Gift, Crown, ShieldCheck, RefreshCcw as RefreshIcon, Sliders, Bell,
   Home, Compass, ShieldAlert, BarChart3, HelpCircle as HelpIcon, Cookie, Bot, PhoneCall,
-  WifiOff, Activity, Play, Flag, Search, Copy, Check, CreditCard, ExternalLink, Ban, UserPlus, MonitorUp, Phone, PhoneForwarded, ArrowLeft
+  WifiOff, Activity, Play, Flag, Search, Copy, Check, CreditCard, ExternalLink, Ban, UserPlus, MonitorUp, Phone, PhoneForwarded, ArrowLeft, Sun, Moon, Music,
+  GripHorizontal, Move, CornerUpRight, RotateCcw
 } from 'lucide-react';
 import { io, Socket } from 'socket.io-client';
 import {
@@ -38,11 +39,11 @@ import {
   FirebaseUser
 } from './firebase';
 import { VideoDiscoveryWatch } from './components/VideoDiscoveryWatch';
-import { LiveStreamsHub } from './components/LiveStreamsHub';
 import { MessagingAndPrivacyView } from './components/MessagingAndPrivacyView';
 import { GlobalFriendsView } from './components/GlobalFriendsView';
 import { OrioAiHelpCenter } from './components/OrioAiHelpCenter';
 import { HomepageShowcaseSection } from './components/HomepageShowcaseSection';
+import { BrandMark } from './components/BrandMark';
 import { COUNTRY_CATALOG, getCountryFlag, getCountryLanguageInfo } from './utils/countryFlags';
 import { CountryFlag } from './components/CountryFlag';
 import { ReferenceLoginScreen, ReferenceLoginStartPayload } from './components/ReferenceLoginScreen';
@@ -54,6 +55,31 @@ import { MultiplayerLiveLounge } from './components/MultiplayerLiveLounge';
 import { GoogleCookiesNotification } from './components/GoogleCookiesNotification';
 import { GoogleAccountSelectorModal, GoogleAuthPayload } from './components/GoogleAccountSelectorModal';
 import { SocialBarAdLoader } from './components/SocialBarAdLoader';
+import { CallRingtoneSettings } from './components/CallRingtoneSettings';
+import { BrandLogoSettings } from './components/BrandLogoSettings';
+import { InCallMusicPlayer } from './components/InCallMusicPlayer';
+import { LiveActivityCounter } from './components/LiveActivityCounter';
+import { AdAuditInspectorDrawer } from './components/AdAuditInspectorDrawer';
+import {
+  attachPassiveAdAuditListeners,
+  getAdAuditSnapshot,
+  isAdDebugQueryEnabled,
+  recordAdRuntimeEvent,
+} from './utils/adAudit';
+import { tryRequestAppFullscreen } from './utils/fullscreen';
+import {
+  OrioUiAction,
+  isExplicitClosePageCommand,
+  attemptExplicitPageCloseSafely,
+} from './utils/orioAiActions';
+
+const CALL_PAGE_LOCK_KEY = 'oriolivecall_call_page_open';
+const CALL_PAGE_MODE_KEY = 'oriolivecall_call_page_mode';
+const CALL_VIDEO_FS_KEY = 'oriolivecall_video_stage_fullscreen';
+const CALL_PAGE_HASH = '#video-connect';
+const PRIVACY_PAGE_PATH = '/privacy';
+const PRIVACY_PAGE_HASH = '#privacy';
+const GOOGLE_LOGIN_COMPLETED_KEY = 'oriolivecall_google_logged_in';
 import {
   isNotificationSoundMuted,
   setNotificationSoundMuted,
@@ -66,8 +92,19 @@ import {
   playCallEndedSound,
   playNotificationSound,
   playIncomingCallRingtone,
+  startIncomingCall,
+  stopIncomingCallRingtone,
   stopAllCallSounds,
+  setSavedCustomRingtone,
+  setSavedFriendRingtone,
 } from './utils/soundEffects';
+import {
+  consumePendingCallTuneGate,
+  saveCallRingtone15s,
+  getCallRingtoneById,
+  setActiveRingtoneId,
+  STRICT_RINGTONE_SECONDS,
+} from './utils/audioLibraryIdb';
 import {
   SubscriptionItem,
   VideoFeedItem,
@@ -124,6 +161,25 @@ interface MatchPreferences {
   targetCountry: string;
 }
 
+export type CanonicalUserGender = 'male' | 'female' | 'other' | 'unspecified';
+export type CanonicalTargetGender = 'any' | 'female' | 'male' | 'other';
+
+export const toCanonicalUserGender = (val: unknown): CanonicalUserGender => {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'female' || s === 'girls' || s === 'girl' || s === 'woman') return 'female';
+  if (s === 'male' || s === 'boys' || s === 'boy' || s === 'man') return 'male';
+  if (s === 'other' || s === 'nonbinary') return 'other';
+  return 'unspecified';
+};
+
+export const toCanonicalTargetGender = (val: unknown): CanonicalTargetGender => {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'female' || s === 'girls' || s === 'girl' || s === 'woman') return 'female';
+  if (s === 'male' || s === 'boys' || s === 'boy' || s === 'man') return 'male';
+  if (s === 'other' || s === 'nonbinary') return 'other';
+  return 'any';
+};
+
 interface Transaction {
   txId: string;
   type: 'deposit' | 'send' | 'receive' | 'withdraw' | 'refund' | 'gift' | 'subscription';
@@ -151,6 +207,21 @@ interface MessageItem {
   video?: string;
   timestamp: string;
   read: boolean;
+  replyTo?: {
+    id: string;
+    senderName: string;
+    text: string;
+  };
+  reactions?: Record<string, string[]>;
+  forwarded?: boolean;
+  textStyle?: 'normal' | 'bold' | 'italic' | 'mono';
+  callLog?: {
+    callId: string;
+    callType: 'video' | 'audio';
+    status: 'answered' | 'missed' | 'declined' | 'cancelled' | 'offline' | 'busy' | 'ended';
+    durationSec?: number;
+    callerName?: string;
+  };
 }
 
 interface ShortVideoItem {
@@ -265,6 +336,7 @@ export default function App() {
   const skippingUntilRef = useRef<number>(0);
   const freeVideoSkipCountRef = useRef<number>(0);
   const [socialBarAdUnlocked, setSocialBarAdUnlocked] = useState(false);
+  const [freeVideoAdTriggerCount, setFreeVideoAdTriggerCount] = useState(0);
   const [enterPulseId, setEnterPulseId] = useState(0);
   const [enterBtnPressed, setEnterBtnPressed] = useState(false);
   const enterAnimTimerRef = useRef<number | null>(null);
@@ -336,12 +408,16 @@ export default function App() {
       const rawBackup = localStorage.getItem('oriolivecall_permanent_id');
       if (rawBackup) savedBackupId = JSON.parse(rawBackup);
     } catch {}
+    const savedGenderRaw = localStorage.getItem('orio_user_gender') || sessionStorage.getItem('orio_user_gender');
+    const defaultGender: 'girls' | 'boys' | 'other' =
+      savedGenderRaw === 'male' ? 'boys' : savedGenderRaw === 'female' ? 'girls' : (savedGenderRaw === 'other' ? 'other' : 'girls');
     const savedUser = localStorage.getItem('oriolivecall_user');
     if (savedUser) {
       try {
         const parsed = JSON.parse(savedUser);
         return {
           ...parsed,
+          gender: parsed.gender || defaultGender,
           userId: parsed.userId || savedBackupId.userId || `ORIO-ID-${Math.floor(100000 + Math.random() * 900000)}`,
           profileId: parsed.profileId || savedBackupId.profileId,
         };
@@ -356,7 +432,7 @@ export default function App() {
       profileId: savedBackupId.profileId,
       name: 'Global Verified User',
       email: 'user@oriolivecall.com',
-      gender: 'girls',
+      gender: defaultGender,
       country: 'Bangladesh',
       birthDate: '2000-01-15',
       age: 26,
@@ -373,12 +449,36 @@ export default function App() {
   const [emailInput, setEmailInput] = useState('');
   const [passInput, setPassInput] = useState('');
 
-  // Splash loading timeout + Firestore connection check + Auto Google Sign-In prompt on every visit
+  // Splash loading timeout + Firestore connection check + Auto Google Sign-In prompt ONLY for users who have never logged in with Google
   useEffect(() => {
     testFirestoreConnection().then(setFirebaseOnline);
+    const hasLoggedInWithGoogle = () => {
+      try {
+        if (localStorage.getItem(GOOGLE_LOGIN_COMPLETED_KEY) === 'true') return true;
+        if (auth.currentUser) return true;
+        const savedUserRaw = localStorage.getItem('oriolivecall_user');
+        if (savedUserRaw) {
+          const parsed = JSON.parse(savedUserRaw) as Partial<UserProfile>;
+          if (parsed?.uid && parsed?.email) {
+            localStorage.setItem(GOOGLE_LOGIN_COMPLETED_KEY, 'true');
+            return true;
+          }
+        }
+      } catch {}
+      return false;
+    };
+
     const timer = setTimeout(() => {
       setIsInitializing(false);
+      if (hasLoggedInWithGoogle()) {
+        setShowAutoGooglePrompt(false);
+        return;
+      }
       try {
+        const isCallPage =
+          window.location.hash === CALL_PAGE_HASH ||
+          localStorage.getItem(CALL_PAGE_LOCK_KEY) === '1';
+        if (isCallPage) return;
         if (!sessionStorage.getItem('oriolivecall_visit_google_prompted')) {
           sessionStorage.setItem('oriolivecall_visit_google_prompted', 'true');
           setShowAutoGooglePrompt(true);
@@ -395,6 +495,11 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (fbUser) {
+        try {
+          localStorage.setItem(GOOGLE_LOGIN_COMPLETED_KEY, 'true');
+          localStorage.setItem('oriolivecall_auth', 'authenticated');
+        } catch {}
+        setShowAutoGooglePrompt(false);
         const loaded = await loadUserFromFirestore(fbUser.uid).catch(() => null);
         const generatedId = loaded?.user?.userId || (user.userId.startsWith('ORIO-ID-') ? user.userId : `ORIO-ID-${fbUser.uid.slice(0, 8).toUpperCase()}`);
         const existingProfileId = loaded?.user?.profileId || loaded?.profile?.profileId || user.profileId;
@@ -431,20 +536,105 @@ export default function App() {
   }, []);
 
   // Preferences
-  const [preferences, setPreferences] = useState<MatchPreferences>({
-    targetGender: 'any',
-    targetCountry: 'all'
+  const [preferences, setPreferences] = useState<MatchPreferences>(() => {
+    const savedTarget = localStorage.getItem('orio_target_gender') || sessionStorage.getItem('orio_target_gender');
+    const targetGender: 'girls' | 'boys' | 'any' =
+      savedTarget === 'female' ? 'girls' : savedTarget === 'male' ? 'boys' : 'any';
+    return {
+      targetGender,
+      targetCountry: 'all'
+    };
   });
 
   // Navigation tab state supporting all menu items including Global Friends, Home Preview & Payment Methods Center
   type OrioTabId =
-    | 'home' | 'chat' | 'friends' | 'videos' | 'community' | 'messages' | 'shorts' | 'live' | 'creators'
+    | 'home' | 'chat' | 'friends' | 'videos' | 'community' | 'messages' | 'shorts' | 'creators'
     | 'profile' | 'creator-dashboard' | 'wallet' | 'send-money' | 'receive-money' | 'history' | 'gifts'
     | 'subscriptions' | 'payment-methods' | 'notifications' | 'settings' | 'help' | 'privacy-policy'
     | 'terms' | 'guidelines' | 'admin';
 
-  const [activeTab, setActiveTabRaw] = useState<OrioTabId>('home');
+  const [activeTab, setActiveTabRaw] = useState<OrioTabId>(() => {
+    try {
+      if (typeof window !== 'undefined' && window.location.hash === CALL_PAGE_HASH) {
+        return 'chat';
+      }
+      if (localStorage.getItem(CALL_PAGE_LOCK_KEY) === '1') {
+        return 'chat';
+      }
+      if (
+        typeof window !== 'undefined' &&
+        (window.location.pathname === PRIVACY_PAGE_PATH || window.location.hash === PRIVACY_PAGE_HASH)
+      ) {
+        return 'privacy-policy';
+      }
+      const saved = sessionStorage.getItem('oriolivecall_session_state_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as { activeTab?: string };
+        if (parsed?.activeTab && parsed.activeTab !== 'live') {
+          return parsed.activeTab as OrioTabId;
+        }
+      }
+    } catch {}
+    return 'home';
+  });
   const [navOpen, setNavOpen] = useState(false);
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof document === 'undefined') return;
+    const syncHeaderHeight = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      document.documentElement.style.setProperty('--orio-header-h', `${h}px`);
+    };
+    syncHeaderHeight();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncHeaderHeight);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', syncHeaderHeight);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', syncHeaderHeight);
+    };
+  }, []);
+  const [adDebugOpen, setAdDebugOpen] = useState<boolean>(() => isAdDebugQueryEnabled());
+
+  useEffect(() => {
+    attachPassiveAdAuditListeners();
+    if (typeof window === 'undefined') return;
+    (window as unknown as { __orioAdAudit?: (open?: boolean) => ReturnType<typeof getAdAuditSnapshot> }).__orioAdAudit = (
+      open?: boolean
+    ) => {
+      if (typeof open === 'boolean') {
+        setAdDebugOpen(open);
+      } else {
+        setAdDebugOpen((prev) => !prev);
+      }
+      return getAdAuditSnapshot();
+    };
+    return () => {
+      try {
+        delete (window as unknown as { __orioAdAudit?: unknown }).__orioAdAudit;
+      } catch {}
+    };
+  }, []);
+  const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => {
+    try {
+      return localStorage.getItem('orio_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', themeMode === 'dark');
+    }
+    try {
+      localStorage.setItem('orio_theme', themeMode);
+    } catch {}
+  }, [themeMode]);
   const tabHistoryRef = useRef<OrioTabId[]>([]);
   const skipHistoryPushRef = useRef(false);
 
@@ -452,11 +642,44 @@ export default function App() {
     setActiveTabRaw((prev) => {
       const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
       if (next !== prev) {
+        const basePath =
+          typeof window !== 'undefined'
+            ? window.location.pathname === PRIVACY_PAGE_PATH
+              ? '/'
+              : window.location.pathname
+            : '/';
+        try {
+          if (next === 'chat') {
+            localStorage.setItem(CALL_PAGE_LOCK_KEY, '1');
+          } else {
+            localStorage.removeItem(CALL_PAGE_LOCK_KEY);
+            localStorage.removeItem(CALL_VIDEO_FS_KEY);
+            if (typeof window !== 'undefined' && window.location.hash === CALL_PAGE_HASH) {
+              window.history.replaceState(
+                { orioTab: next },
+                '',
+                next === 'privacy-policy'
+                  ? `${basePath}${window.location.search}${PRIVACY_PAGE_HASH}`
+                  : `${basePath}${window.location.search}`
+              );
+            }
+          }
+        } catch {}
         if (!skipHistoryPushRef.current) {
           tabHistoryRef.current.push(prev);
           if (tabHistoryRef.current.length > 30) tabHistoryRef.current.shift();
           try {
-            window.history.pushState({ orioTab: next }, '');
+            const targetUrl =
+              next === 'chat'
+                ? CALL_PAGE_HASH
+                : next === 'privacy-policy'
+                  ? `${basePath}${window.location.search}${PRIVACY_PAGE_HASH}`
+                  : `${basePath}${window.location.search}`;
+            window.history.pushState(
+              { orioTab: next, liveCallLocked: next === 'chat' },
+              '',
+              targetUrl
+            );
           } catch {}
         }
         if (typeof window !== 'undefined') {
@@ -586,8 +809,58 @@ export default function App() {
   });
   const [showInstagramCamera, setShowInstagramCamera] = useState(false);
   const [activeInstagramCall, setActiveInstagramCall] = useState<CallSessionInfo | null>(null);
-  const [callPageMode, setCallPageMode] = useState<'free_connect' | 'private_friend'>('free_connect');
+  const [callPageMode, setCallPageMode] = useState<'free_connect' | 'private_friend'>(() => {
+    try {
+      const savedMode = localStorage.getItem(CALL_PAGE_MODE_KEY);
+      if (savedMode === 'private_friend' || savedMode === 'free_connect') {
+        return savedMode;
+      }
+      const saved = sessionStorage.getItem('oriolivecall_session_state_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as { callPageMode?: 'free_connect' | 'private_friend' };
+        if (parsed?.callPageMode === 'private_friend' || parsed?.callPageMode === 'free_connect') {
+          return parsed.callPageMode;
+        }
+      }
+    } catch {}
+    return 'free_connect';
+  });
   const [directFriendIdInput, setDirectFriendIdInput] = useState('');
+
+  const startDirectCall = useCallback(
+    (
+      peerId: string,
+      peerName?: string,
+      callType: 'video' | 'audio' = 'video',
+      peerProfileId?: string,
+      peerAvatar?: string
+    ) => {
+      const cleanId = String(peerId || '').trim();
+      if (!cleanId) {
+        showToast('Please enter a valid Friend Profile ID or username.', 'error');
+        return;
+      }
+      // Unlock Web Audio & shared HTMLAudioElement synchronously inside the Call click gesture
+      unlockAudioEngine();
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {});
+      }
+      const callId = `CALL-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const resolvedProfileId =
+        (peerProfileId || '').trim() || (cleanId.toUpperCase().startsWith('ORI-') ? cleanId.toUpperCase() : cleanId);
+      setActiveInstagramCall({
+        callId,
+        partnerId: cleanId,
+        partnerName: peerName || cleanId,
+        partnerProfileId: resolvedProfileId,
+        partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
+        callType,
+        isIncoming: false,
+      });
+      showToast(`Calling ${peerName || cleanId} (${callType.toUpperCase()})...`, 'info');
+    },
+    []
+  );
 
   const handleLaunchPrivateFriendCall = (
     peerId: string,
@@ -596,20 +869,7 @@ export default function App() {
     peerProfileId?: string,
     peerAvatar?: string
   ) => {
-    const cleanId = peerId.trim();
-    if (!cleanId) {
-      showToast('Please enter a valid Friend Profile ID or username.', 'error');
-      return;
-    }
-    setActiveInstagramCall({
-      partnerId: cleanId,
-      partnerName: peerName || cleanId,
-      partnerProfileId: peerProfileId || (cleanId.startsWith('ORI-') ? cleanId : 'ORI-100204'),
-      partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-      callType,
-      isIncoming: false,
-    });
-    showToast(`Calling ${peerName || cleanId} (${callType.toUpperCase()})...`, 'info');
+    startDirectCall(peerId, peerName, callType, peerProfileId, peerAvatar);
   };
   const [ageModalOpen, setAgeModalOpen] = useState(false);
   const [verifyDobInput, setVerifyDobInput] = useState('');
@@ -631,6 +891,19 @@ export default function App() {
     suspendedReason: string | null;
   }>>([]);
   const [moderationReports, setModerationReports] = useState<ModerationReportItem[]>([]);
+  const [contentPolicy, setContentPolicy] = useState<{
+    autoApproveContent: boolean;
+    allowSensitiveContent: boolean;
+    requireAgeWarning: boolean;
+    severeHarmProtection: boolean;
+    updatedAt?: string;
+  }>({
+    autoApproveContent: true,
+    allowSensitiveContent: true,
+    requireAgeWarning: true,
+    severeHarmProtection: true,
+  });
+  const [savingContentPolicy, setSavingContentPolicy] = useState(false);
   const [reportModalTarget, setReportModalTarget] = useState<{
     targetType: 'video' | 'short' | 'livestream' | 'user' | 'message' | 'global_message' | 'reply' | 'group' | 'group_message';
     targetId: string;
@@ -666,9 +939,19 @@ export default function App() {
   });
 
   // Messaging State
-  const [messages, setMessages] = useState<MessageItem[]>([
-    { id: 'msg-1', senderId: 'support@oriolivecall.com', recipientId: 'guest-user', text: 'Welcome to OrioLiveCall! Private messaging respects your privacy settings.', timestamp: new Date().toISOString(), read: false }
-  ]);
+  const [messages, setMessages] = useState<MessageItem[]>(() => {
+    const fallback: MessageItem[] = [
+      { id: 'msg-1', senderId: 'support@oriolivecall.com', recipientId: 'guest-user', text: 'Welcome to OrioLiveCall! Private messaging respects your privacy settings.', timestamp: new Date().toISOString(), read: false }
+    ];
+    try {
+      const raw = localStorage.getItem('oriolivecall_deleted_msg_ids');
+      if (raw) {
+        const deleted = new Set<string>(JSON.parse(raw).map((x: unknown) => String(x)));
+        return fallback.filter((m) => !deleted.has(m.id));
+      }
+    } catch {}
+    return fallback;
+  });
 
   // Hot Shorts State
   const [shorts, setShorts] = useState<ShortVideoItem[]>([]);
@@ -676,6 +959,21 @@ export default function App() {
 
   // Video chat & WebRTC advanced state
   const [socket, setSocket] = useState<Socket | null>(null);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    const handleOnline = () => setIsBrowserOnline(true);
+    const handleOffline = () => setIsBrowserOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
   const [chatState, setChatState] = useState<
     'idle' | 'searching' | 'confirming' | 'connected' | 'reconnecting' | 'disconnected' | 'ai-talking'
   >('idle');
@@ -713,7 +1011,153 @@ export default function App() {
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [showCallSettings, setShowCallSettings] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showCallMusicDrawer, setShowCallMusicDrawer] = useState(false);
+  const [callMusicStopSignal, setCallMusicStopSignal] = useState(0);
+  const [callMusicPlaying, setCallMusicPlaying] = useState(false);
+  const [callMusicHasTrack, setCallMusicHasTrack] = useState(false);
+
+  // Global atomic post-ad handoff for pendingCallTuneGate (recovers across tab reload, focus, Messaging, or any route)
+  useEffect(() => {
+    const processPendingCallTuneGate = async () => {
+      if (document.visibilityState === 'hidden') return;
+      // Wait briefly so mounted CallRingtoneSettings / FriendRingtonePickerDrawer can commit in-memory WAV Blob first
+      const gate = await new Promise<ReturnType<typeof consumePendingCallTuneGate>>((resolve) => {
+        window.setTimeout(() => resolve(consumePendingCallTuneGate()), 280);
+      });
+      if (!gate) return;
+
+      const existing = await getCallRingtoneById(gate.trackId);
+      const startSec = typeof gate.startSec === 'number' ? Math.max(0, gate.startSec) : 0;
+      const durSec = Math.min(
+        STRICT_RINGTONE_SECONDS,
+        Math.max(0.5, typeof gate.durationSec === 'number' ? gate.durationSec : STRICT_RINGTONE_SECONDS)
+      );
+      const endSec =
+        typeof gate.endSec === 'number' && gate.endSec > startSec
+          ? Math.min(startSec + STRICT_RINGTONE_SECONDS, gate.endSec)
+          : startSec + durSec;
+
+      if (!existing && gate.previewUrl) {
+        const verified = await saveCallRingtone15s({
+          id: gate.trackId,
+          name: gate.title,
+          sourceTitle: gate.artist || gate.title,
+          sourceType: gate.sourceType,
+          startSec,
+          endSec,
+          durationSec: durSec,
+          maxDurationSec: 15,
+          streamUrl: gate.previewUrl,
+          createdAt: Date.now(),
+        });
+        if (!verified) {
+          showToast('Could not finish saving pending Call Tune. Please try again.', 'error');
+          return;
+        }
+      }
+
+      if (existing || gate.previewUrl) {
+        await setActiveRingtoneId(gate.trackId);
+        if (gate.targetUserId && gate.previewUrl) {
+          setSavedFriendRingtone(gate.targetUserId, {
+            url: gate.previewUrl,
+            title: gate.title,
+            artist: gate.artist || '15s Call Tune',
+            clipStart: startSec,
+            clipEnd: endSec,
+          });
+        } else if (gate.previewUrl) {
+          setSavedCustomRingtone(
+            gate.title,
+            gate.previewUrl,
+            existing?.blob ? undefined : { startSec, endSec },
+            gate.trackId
+          );
+        }
+        window.dispatchEvent(new CustomEvent('orio-call-ringtones-changed'));
+        showToast(
+          lang === 'bn'
+            ? `কল টিউন সেভ ও সক্রিয় হয়েছে: ${gate.title}`
+            : `Call Tune saved & activated: ${gate.title}`,
+          'success'
+        );
+      }
+    };
+
+    void processPendingCallTuneGate();
+    const onFocusOrVis = () => {
+      if (document.visibilityState !== 'hidden') {
+        void processPendingCallTuneGate();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVis);
+    document.addEventListener('visibilitychange', onFocusOrVis);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVis);
+      document.removeEventListener('visibilitychange', onFocusOrVis);
+    };
+  }, [lang]);
+
+  // Per-Entry Reward Ad Gate for Free Video Connect ('chat')
+  const [videoGateUnlockedVisit, setVideoGateUnlockedVisit] = useState(false);
+  const [showRewardAdModal, setShowRewardAdModal] = useState(false);
+
+  const handleOpenFreeVideoConnect = useCallback(() => {
+    // If not unlocked for this visit, prompt reward ad gate
+    if (!videoGateUnlockedVisit) {
+      setShowRewardAdModal(true);
+    } else {
+      setActiveTab('chat');
+    }
+  }, [videoGateUnlockedVisit, setActiveTab]);
+
+  const handleWatchRewardAdAndEnter = useCallback(() => {
+    const smartLinkUrl = 'https://asiafilm.org/4/3563f59438415f09872717b4f2677d02';
+    try {
+      const newWin = window.open(smartLinkUrl, '_blank', 'noopener,noreferrer');
+      if (!newWin) {
+        // Fallback if popup blocked
+        window.location.href = smartLinkUrl;
+      }
+    } catch {
+      try {
+        window.location.href = smartLinkUrl;
+      } catch {}
+    }
+    setVideoGateUnlockedVisit(true);
+    setShowRewardAdModal(false);
+    setActiveTab('chat');
+    showToast('Reward ad unlocked! Entering Free Video Connect.', 'success');
+  }, [setActiveTab, showToast]);
+
+  const handleExitFreeVideoConnect = useCallback(() => {
+    setVideoGateUnlockedVisit(false);
+    setShowRewardAdModal(false);
+    setActiveTab('home');
+  }, [setActiveTab]);
+  const handleCallMusicPlaybackChange = useCallback(
+    (state: { isPlaying: boolean; hasTrack: boolean; title?: string }) => {
+      setCallMusicPlaying(state.isPlaying);
+      setCallMusicHasTrack(state.hasTrack);
+    },
+    []
+  );
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
+    try {
+      return (
+        localStorage.getItem(CALL_PAGE_LOCK_KEY) === '1' &&
+        localStorage.getItem(CALL_VIDEO_FS_KEY) === '1'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [showExitCallConfirm, setShowExitCallConfirm] = useState(false);
+  const wantsVideoFullscreenRef = useRef<boolean>(isFullscreen);
+  const lastAdReturnAtRef = useRef<number>(0);
+  const activeTabRef = useRef<OrioTabId>(activeTab);
+  const callPageLockedRef = useRef<boolean>(activeTab === 'chat');
+  const hasActiveCallRef = useRef<boolean>(false);
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [postCallFeedbackSession, setPostCallFeedbackSession] = useState<CallFeedbackSession | null>(null);
   const [submittingCallRating, setSubmittingCallRating] = useState(false);
@@ -757,11 +1201,209 @@ export default function App() {
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const activeInstagramCallRef = useRef<CallSessionInfo | null>(null);
+  const userIdentityRef = useRef<{
+    userId?: string;
+    profileId?: string;
+    email?: string;
+    uid?: string;
+  }>({});
   const streamRef = useRef<MediaStream | null>(null);
   const isMicOnRef = useRef(isMicOn);
   const isSpeakerOnRef = useRef(isSpeakerOn);
   const prevBytesRef = useRef<{ bytes: number; timestamp: number } | null>(null);
   const prevPacketsRef = useRef<{ lost: number; received: number } | null>(null);
+  const iceRestartAttemptsRef = useRef<number>(0);
+  const iceRestartTimerRef = useRef<number | null>(null);
+  const lastLowBandwidthRef = useRef<boolean>(false);
+
+  // Active call detector for strict setting lock & safety
+  const isCallActive =
+    chatState === 'connected' ||
+    chatState === 'reconnecting' ||
+    chatState === 'confirming' ||
+    chatState === 'searching' ||
+    Boolean(activeInstagramCall);
+
+  const handleUpdateCanonicalGender = useCallback((newGender: 'girls' | 'boys' | 'other') => {
+    if (isCallActive) {
+      showToast(
+        lang === 'bn'
+          ? '🔒 কল চলছে: জেন্ডার পরিবর্তন করা যাবে না। পরিবর্তন করতে বর্তমান কল শেষ করুন।'
+          : '🔒 Active call in progress. End current call to change gender settings.',
+        'error'
+      );
+      return;
+    }
+    const canonical = toCanonicalUserGender(newGender);
+    setUser((prev) => {
+      const next = { ...prev, gender: newGender };
+      try {
+        localStorage.setItem('oriolivecall_user', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    try {
+      localStorage.setItem('orio_user_gender', canonical);
+      sessionStorage.setItem('orio_user_gender', canonical);
+    } catch {}
+    showToast(
+      lang === 'bn'
+        ? `জেন্ডার প্রোফাইল আপডেট হয়েছে: ${newGender === 'boys' ? 'পুরুষ (Male)' : newGender === 'girls' ? 'মহিলা (Female)' : 'অন্যান্য (Other)'}`
+        : `Gender profile updated to: ${canonical.toUpperCase()}`,
+      'success'
+    );
+  }, [isCallActive, lang, showToast]);
+
+  const handleUpdateTargetGender = useCallback((newTarget: 'girls' | 'boys' | 'any') => {
+    if (isCallActive) {
+      showToast(
+        lang === 'bn'
+          ? '🔒 কল চলছে: পছন্দের পার্টনার ফিল্টার পরিবর্তন করা যাবে না। পরিবর্তন করতে বর্তমান কল শেষ করুন।'
+          : '🔒 Active call in progress. End current call to change partner filter.',
+        'error'
+      );
+      return;
+    }
+    setPreferences((prev) => ({ ...prev, targetGender: newTarget }));
+    const canonicalTarget = toCanonicalTargetGender(newTarget);
+    try {
+      localStorage.setItem('orio_target_gender', canonicalTarget);
+      sessionStorage.setItem('orio_target_gender', canonicalTarget);
+    } catch {}
+  }, [isCallActive, lang, showToast]);
+
+  // Draggable Camera PiP state & refs (persisted in sessionStorage: 'orio_cam_pos')
+  const camPipBoxRef = useRef<HTMLDivElement>(null);
+  const camPipDragRef = useRef<{
+    startX: number;
+    startY: number;
+    initialPipX: number;
+    initialPipY: number;
+    hasMoved: boolean;
+  } | null>(null);
+  const [isDraggingCamPip, setIsDraggingCamPip] = useState(false);
+  const [camPipPos, setCamPipPos] = useState<{ x: number; y: number } | null>(() => {
+    try {
+      const saved = sessionStorage.getItem('orio_cam_pos');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (typeof parsed?.x === 'number' && typeof parsed?.y === 'number') {
+          return { x: parsed.x, y: parsed.y };
+        }
+      }
+    } catch {}
+    return null;
+  });
+
+  const clampCamPipPosition = useCallback((x: number, y: number): { x: number; y: number } => {
+    const stage = videoStageRef.current;
+    if (!stage) return { x: Math.max(8, x), y: Math.max(8, y) };
+    const rect = stage.getBoundingClientRect();
+    const pipW = 120;
+    const pipH = 80;
+    const pad = 8;
+    const bottomPad = 56;
+    const maxX = Math.max(pad, rect.width - pipW - pad);
+    const maxY = Math.max(pad, rect.height - pipH - bottomPad);
+    return {
+      x: Math.min(Math.max(pad, x), maxX),
+      y: Math.min(Math.max(pad, y), maxY),
+    };
+  }, []);
+
+  const handleCamPipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    const pipEl = camPipBoxRef.current || e.currentTarget;
+    try {
+      pipEl.setPointerCapture(e.pointerId);
+    } catch {}
+
+    const stage = videoStageRef.current;
+    if (!stage) return;
+    const stageRect = stage.getBoundingClientRect();
+    const pipRect = pipEl.getBoundingClientRect();
+
+    const currentX = pipRect.left - stageRect.left;
+    const currentY = pipRect.top - stageRect.top;
+
+    camPipDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      initialPipX: currentX,
+      initialPipY: currentY,
+      hasMoved: false,
+    };
+    setIsDraggingCamPip(true);
+  };
+
+  const handleCamPipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!camPipDragRef.current) return;
+    const dx = e.clientX - camPipDragRef.current.startX;
+    const dy = e.clientY - camPipDragRef.current.startY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      camPipDragRef.current.hasMoved = true;
+    }
+    const newX = camPipDragRef.current.initialPipX + dx;
+    const newY = camPipDragRef.current.initialPipY + dy;
+    const clamped = clampCamPipPosition(newX, newY);
+    setCamPipPos(clamped);
+  };
+
+  const handleCamPipPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!camPipDragRef.current) return;
+    try {
+      (camPipBoxRef.current || e.currentTarget).releasePointerCapture(e.pointerId);
+    } catch {}
+    setIsDraggingCamPip(false);
+    if (camPipDragRef.current.hasMoved && camPipPos) {
+      try {
+        sessionStorage.setItem('orio_cam_pos', JSON.stringify(camPipPos));
+      } catch {}
+    }
+    camPipDragRef.current = null;
+  };
+
+  const cycleCamPipCorner = useCallback(() => {
+    const stage = videoStageRef.current;
+    if (!stage) return;
+    const stageRect = stage.getBoundingClientRect();
+    const pipW = 120;
+    const pipH = 80;
+    const pad = 8;
+    const bPad = 56;
+    const corners = [
+      { name: 'bottom-right', x: Math.max(pad, stageRect.width - pipW - pad), y: Math.max(pad, stageRect.height - pipH - bPad) },
+      { name: 'bottom-left', x: pad, y: Math.max(pad, stageRect.height - pipH - bPad) },
+      { name: 'top-left', x: pad, y: pad },
+      { name: 'top-right', x: Math.max(pad, stageRect.width - pipW - pad), y: pad },
+    ];
+    const cur = camPipPos || corners[0];
+    let closest = 0;
+    let minD = Infinity;
+    corners.forEach((c, idx) => {
+      const d = Math.hypot(c.x - cur.x, c.y - cur.y);
+      if (d < minD) {
+        minD = d;
+        closest = idx;
+      }
+    });
+    const nextCorner = corners[(closest + 1) % corners.length];
+    setCamPipPos(nextCorner);
+    try {
+      sessionStorage.setItem('orio_cam_pos', JSON.stringify(nextCorner));
+    } catch {}
+  }, [camPipPos]);
+
+  const resetCamPipPosition = useCallback(() => {
+    setCamPipPos(null);
+    try {
+      sessionStorage.removeItem('orio_cam_pos');
+    } catch {}
+    showToast('Camera PiP snapped back to default position.', 'info');
+  }, [showToast]);
 
   // Live API Audio Refs
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
@@ -772,6 +1414,15 @@ export default function App() {
   useEffect(() => { streamRef.current = stream; }, [stream]);
   useEffect(() => { isMicOnRef.current = isMicOn; }, [isMicOn]);
   useEffect(() => { isSpeakerOnRef.current = isSpeakerOn; }, [isSpeakerOn]);
+  useEffect(() => { activeInstagramCallRef.current = activeInstagramCall; }, [activeInstagramCall]);
+  useEffect(() => {
+    userIdentityRef.current = {
+      userId: user.userId,
+      profileId: user.profileId,
+      email: firebaseUser?.email || user.email,
+      uid: firebaseUser?.uid,
+    };
+  }, [user.userId, user.profileId, user.email, firebaseUser?.email, firebaseUser?.uid]);
 
   // Real-time WebRTC connection stability, stats & adaptive resolution monitor (never claims 4K/HD unless measured)
   const evaluateNetworkAndWebRTC = useCallback(async () => {
@@ -904,7 +1555,7 @@ export default function App() {
         }
       }
 
-      // Adaptive WebRTC bitrate & resolution scaling based on live conditions
+      // Adaptive WebRTC bitrate, framerate & resolution scaling based on live conditions
       if (autoAdaptiveQuality && pc.connectionState === 'connected') {
         const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
         if (videoSender) {
@@ -912,10 +1563,16 @@ export default function App() {
             const params = videoSender.getParameters();
             if (params.encodings && params.encodings.length > 0) {
               const targetScale = signalBars <= 1 ? 2 : signalBars === 2 ? 1.5 : 1;
-              const targetBitrate = signalBars <= 1 ? 450_000 : signalBars === 2 ? 1_200_000 : (videoQuality === '4K' ? 8_000_000 : 2_500_000);
-              if (params.encodings[0].scaleResolutionDownBy !== targetScale || params.encodings[0].maxBitrate !== targetBitrate) {
+              const targetBitrate = signalBars <= 1 ? 420_000 : signalBars === 2 ? 1_100_000 : (videoQuality === '4K' ? 6_000_000 : 2_500_000);
+              const targetFramerate = signalBars <= 1 ? 15 : signalBars === 2 ? 20 : 30;
+              if (
+                params.encodings[0].scaleResolutionDownBy !== targetScale ||
+                params.encodings[0].maxBitrate !== targetBitrate ||
+                params.encodings[0].maxFramerate !== targetFramerate
+              ) {
                 params.encodings[0].scaleResolutionDownBy = targetScale;
                 params.encodings[0].maxBitrate = targetBitrate;
+                params.encodings[0].maxFramerate = targetFramerate;
                 await videoSender.setParameters(params).catch(() => {});
               }
             }
@@ -923,9 +1580,35 @@ export default function App() {
             // Browser may not support all encoding parameters on current codec
           }
         }
+        // Prioritize voice audio packets so speech does not freeze during congestion
+        const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+        if (audioSender) {
+          try {
+            const aParams = audioSender.getParameters();
+            if (aParams.encodings && aParams.encodings.length > 0) {
+              const enc = aParams.encodings[0] as RTCRtpEncodingParameters & {
+                priority?: 'very-low' | 'low' | 'medium' | 'high';
+                networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+              };
+              if (enc.priority !== 'high' || enc.networkPriority !== 'high') {
+                enc.priority = 'high';
+                enc.networkPriority = 'high';
+                await audioSender.setParameters(aParams).catch(() => {});
+              }
+            }
+          } catch {
+            // Optional priority hint
+          }
+        }
       }
 
-      setNetworkStats({
+      const isLowBw = signalBars <= 1;
+      if (lastLowBandwidthRef.current !== isLowBw) {
+        lastLowBandwidthRef.current = isLowBw;
+        window.dispatchEvent(new CustomEvent('orio-low-bandwidth', { detail: { low: isLowBw } }));
+      }
+
+      const nextStats: CallNetworkStats = {
         signalBars,
         status,
         rttMs,
@@ -938,7 +1621,23 @@ export default function App() {
         iceState,
         networkType: netType,
         downlinkMbps: downlink,
-      });
+      };
+      setNetworkStats((prev) =>
+        prev.signalBars === nextStats.signalBars &&
+        prev.status === nextStats.status &&
+        prev.rttMs === nextStats.rttMs &&
+        prev.packetLossPct === nextStats.packetLossPct &&
+        prev.bitrateKbps === nextStats.bitrateKbps &&
+        prev.width === nextStats.width &&
+        prev.height === nextStats.height &&
+        prev.fps === nextStats.fps &&
+        prev.qualityTier === nextStats.qualityTier &&
+        prev.iceState === nextStats.iceState &&
+        prev.networkType === nextStats.networkType &&
+        prev.downlinkMbps === nextStats.downlinkMbps
+          ? prev
+          : nextStats
+      );
       return;
     }
 
@@ -969,7 +1668,7 @@ export default function App() {
       status = 'excellent';
     }
 
-    setNetworkStats({
+    const nextIdleStats: CallNetworkStats = {
       signalBars,
       status,
       rttMs: navRtt,
@@ -982,7 +1681,26 @@ export default function App() {
       iceState: chatState === 'ai-talking' ? (aiLiveActive ? 'live-ai' : aiLiveConnecting ? 'connecting' : 'ready') : (socket?.connected ? 'signaling-ok' : 'connecting'),
       networkType: netType,
       downlinkMbps: downlink,
-    });
+    };
+    const isLowIdle = signalBars <= 1;
+    if (lastLowBandwidthRef.current !== isLowIdle) {
+      lastLowBandwidthRef.current = isLowIdle;
+      window.dispatchEvent(new CustomEvent('orio-low-bandwidth', { detail: { low: isLowIdle } }));
+    }
+    setNetworkStats((prev) =>
+      prev.signalBars === nextIdleStats.signalBars &&
+      prev.status === nextIdleStats.status &&
+      prev.rttMs === nextIdleStats.rttMs &&
+      prev.width === nextIdleStats.width &&
+      prev.height === nextIdleStats.height &&
+      prev.fps === nextIdleStats.fps &&
+      prev.qualityTier === nextIdleStats.qualityTier &&
+      prev.iceState === nextIdleStats.iceState &&
+      prev.networkType === nextIdleStats.networkType &&
+      prev.downlinkMbps === nextIdleStats.downlinkMbps
+        ? prev
+        : nextIdleStats
+    );
   }, [chatState, isCameraOn, videoQuality, autoAdaptiveQuality, socket, aiLiveActive, aiLiveConnecting, stream]);
 
   const evaluateNetworkRef = useRef(evaluateNetworkAndWebRTC);
@@ -992,7 +1710,7 @@ export default function App() {
 
   useEffect(() => {
     evaluateNetworkAndWebRTC();
-    const intervalMs = chatState === 'connected' || chatState === 'ai-talking' ? 1500 : 3000;
+    const intervalMs = chatState === 'connected' || chatState === 'ai-talking' ? 2500 : 3500;
     const timer = setInterval(() => evaluateNetworkRef.current(), intervalMs);
 
     const handleNetChange = () => evaluateNetworkRef.current();
@@ -1032,10 +1750,21 @@ export default function App() {
     return `${mins}:${secs}`;
   };
 
-  // Fullscreen listener & toggle
+  // Fullscreen listener & toggle (CSS-persistent fullscreen survives ads exiting native fullscreen)
   useEffect(() => {
     const handleFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      if (document.fullscreenElement) {
+        setIsFullscreen(true);
+      } else {
+        // Record return time so a tap closing an ad overlay never hits Exit accidentally
+        lastAdReturnAtRef.current = Date.now();
+        // Keep the CSS fullscreen stage active unless the user explicitly exited fullscreen
+        if (wantsVideoFullscreenRef.current) {
+          setIsFullscreen(true);
+        } else {
+          setIsFullscreen(false);
+        }
+      }
     };
     document.addEventListener('fullscreenchange', handleFsChange);
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
@@ -1043,16 +1772,27 @@ export default function App() {
 
   const toggleFullscreen = async () => {
     try {
-      if (!document.fullscreenElement) {
-        if (videoStageRef.current?.requestFullscreen) {
-          await videoStageRef.current.requestFullscreen();
+      if (!isFullscreen) {
+        wantsVideoFullscreenRef.current = true;
+        try {
+          localStorage.setItem(CALL_VIDEO_FS_KEY, '1');
+        } catch {}
+        setIsFullscreen(true);
+        if (!document.fullscreenElement && videoStageRef.current?.requestFullscreen) {
+          await videoStageRef.current.requestFullscreen().catch(() => {});
         }
       } else {
-        await document.exitFullscreen();
+        wantsVideoFullscreenRef.current = false;
+        try {
+          localStorage.removeItem(CALL_VIDEO_FS_KEY);
+        } catch {}
+        setIsFullscreen(false);
+        if (document.fullscreenElement) {
+          await document.exitFullscreen().catch(() => {});
+        }
       }
-    } catch (err) {
-      console.error('Fullscreen error:', err);
-      showToast('Fullscreen mode is blocked by browser settings.', 'error');
+    } catch {
+      // Keep CSS fullscreen working even if browser native fullscreen API is blocked
     }
   };
 
@@ -1089,7 +1829,6 @@ export default function App() {
       navCommunity: "Global Community",
       navMessages: "Live Messaging",
       navShorts: "Hot Shorts",
-      navLive: "Global Live",
       navCreators: "Discover Creators",
       navProfile: "My Profile",
       navCreatorDash: "Creator Dashboard",
@@ -1146,7 +1885,6 @@ export default function App() {
       navCommunity: "গ্লোবাল কমিউনিটি",
       navMessages: "লাইভ মেসেজ",
       navShorts: "হট শর্টস",
-      navLive: "গ্লোবাল লাইভ",
       navCreators: "ক্রিয়েটর খুঁজুন",
       navProfile: "আমার প্রোফাইল",
       navCreatorDash: "ক্রিয়েটর ড্যাশবোর্ড",
@@ -1237,6 +1975,7 @@ export default function App() {
       localStorage.setItem('oriolivecall_user', JSON.stringify(googleUser));
       localStorage.setItem('oriolivecall_permanent_id', JSON.stringify({ userId: googleUser.userId, profileId: googleUser.profileId }));
       localStorage.setItem('oriolivecall_auth', 'authenticated');
+      localStorage.setItem(GOOGLE_LOGIN_COMPLETED_KEY, 'true');
       localStorage.setItem('oriolivecall_age18_confirmed', 'true');
       setShowAutoGooglePrompt(false);
       setCookie18Checked(true);
@@ -1273,6 +2012,7 @@ export default function App() {
       localStorage.setItem('oriolivecall_user', JSON.stringify(googleUser));
       localStorage.setItem('oriolivecall_permanent_id', JSON.stringify({ userId: googleUser.userId, profileId: googleUser.profileId }));
       localStorage.setItem('oriolivecall_auth', 'authenticated');
+      localStorage.setItem(GOOGLE_LOGIN_COMPLETED_KEY, 'true');
       localStorage.setItem('oriolivecall_age18_confirmed', 'true');
       setShowAutoGooglePrompt(false);
       setCookie18Checked(true);
@@ -1295,39 +2035,135 @@ export default function App() {
     camId: string = selectedCameraId,
     micId: string = selectedMicId,
     wantVideo: boolean = isCameraOn,
-    wantAudio: boolean = isMicOn
-  ) => {
-    try {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((tr) => tr.stop());
+    wantAudio: boolean = isMicOn,
+    silent: boolean = false,
+    facingOverride?: 'user' | 'environment'
+  ): Promise<MediaStream | null> => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      if (!silent) {
+        showToast('Camera and microphone are not supported in this browser.', 'error');
       }
+      return null;
+    }
 
+    const targetFacing = facingOverride || facingMode;
+
+    try {
       const videoConstraints: MediaTrackConstraints | boolean = wantVideo
         ? {
-            ...(camId ? { deviceId: { exact: camId } } : { facingMode }),
+            ...(camId ? { deviceId: { ideal: camId } } : { facingMode: { ideal: targetFacing } }),
             width: { ideal: quality === '4K' ? 3840 : quality === 'HD' ? 1920 : 640 },
             height: { ideal: quality === '4K' ? 2160 : quality === 'HD' ? 1080 : 480 },
+            frameRate: { ideal: quality === 'SD' ? 15 : 24, max: quality === 'SD' ? 20 : 30 },
           }
         : false;
 
       const audioConstraints: MediaTrackConstraints | boolean = wantAudio
         ? {
-            ...(micId ? { deviceId: { exact: micId } } : {}),
+            ...(micId ? { deviceId: { ideal: micId } } : {}),
             echoCancellation: true,
             noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: { ideal: 1 },
+            sampleRate: { ideal: 48000 },
+            sampleSize: { ideal: 16 },
+          }
+        : false;
+
+      const basicAudioConstraints: MediaTrackConstraints | boolean = wantAudio
+        ? {
+            ...(micId ? { deviceId: { ideal: micId } } : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
           }
         : false;
 
       if (!videoConstraints && !audioConstraints) {
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((tr) => tr.stop());
+        }
         setStream(null);
         if (localVideoRef.current) localVideoRef.current.srcObject = null;
         return null;
       }
 
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
-        audio: audioConstraints,
-      });
+      let mediaStream: MediaStream | null = null;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: audioConstraints,
+        });
+      } catch (firstErr: any) {
+        // Fallback 0: Retry with basic voice constraints if ideal sampleRate/channelCount caused rejection
+        if (wantAudio) {
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              video: wantVideo ? { ...(camId ? { deviceId: { ideal: camId } } : { facingMode: { ideal: targetFacing } }), frameRate: { ideal: 24, max: 30 } } : false,
+              audio: basicAudioConstraints,
+            });
+          } catch {}
+        }
+        // Fallback 1: If video failed or was denied, try audio-only if wantAudio is true
+        if (!mediaStream && wantVideo && wantAudio) {
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              video: false,
+              audio: basicAudioConstraints,
+            });
+            setIsCameraOn(false);
+            if (!silent) {
+              showToast(
+                lang === 'bn'
+                  ? 'ক্যামেরা অনুপলব্ধ — অডিও মোডে সংযুক্ত হওয়া হচ্ছে।'
+                  : 'Camera unavailable — continuing with audio only.',
+                'info'
+              );
+            }
+          } catch {
+            // Audio also failed
+          }
+        }
+
+        // Fallback 2: If wantVideo and wantAudio was false, try simple video without resolution constraints
+        if (!mediaStream && wantVideo && !wantAudio) {
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          } catch {}
+        }
+
+        if (!mediaStream) {
+          const isDenied =
+            firstErr?.name === 'NotAllowedError' ||
+            firstErr?.name === 'PermissionDeniedError' ||
+            /denied/i.test(firstErr?.message || '');
+          if (!silent) {
+            if (isDenied) {
+              showToast(
+                lang === 'bn'
+                  ? 'ক্যামেরা বা মাইক্রোফোনের পারমিশন ব্লক করা আছে। ব্রাউজার সাইট সেটিংস থেকে পারমিশন দিন।'
+                  : 'Camera or microphone access was blocked. Please allow permissions in browser settings.',
+                'error'
+              );
+            } else {
+              showToast(
+                lang === 'bn'
+                  ? 'ক্যামেরা বা মাইক্রোফোন সংযোগে সমস্যা হয়েছে।'
+                  : 'Camera or microphone device is unavailable.',
+                'error'
+              );
+            }
+          }
+          return null;
+        }
+      }
+
+      if (streamRef.current && streamRef.current !== mediaStream) {
+        streamRef.current.getTracks().forEach((tr) => tr.stop());
+      }
 
       setStream(mediaStream);
       if (localVideoRef.current) {
@@ -1353,9 +2189,10 @@ export default function App() {
 
       await refreshDevices();
       return mediaStream;
-    } catch (err) {
-      console.error('Media permission error:', err);
-      showToast('Camera/Microphone access denied or unavailable. Check browser permissions.', 'error');
+    } catch {
+      if (!silent) {
+        showToast('Camera/Microphone access is unavailable. Check browser permissions.', 'error');
+      }
       return null;
     }
   };
@@ -1369,6 +2206,10 @@ export default function App() {
 
   // Camera ON/OFF toggle (hardware track stop/re-acquire so camera light turns off cleanly)
   const toggleCamera = async () => {
+    if (activeInstagramCall) {
+      window.dispatchEvent(new CustomEvent('orio-ai-call-control', { detail: { control: 'toggle-camera' } }));
+      return;
+    }
     if (isCameraOn) {
       if (streamRef.current) {
         streamRef.current.getVideoTracks().forEach((track) => {
@@ -1377,16 +2218,24 @@ export default function App() {
         });
       }
       setIsCameraOn(false);
-      showToast('Camera turned OFF', 'info');
+      showToast(lang === 'bn' ? 'ক্যামেরা বন্ধ করা হয়েছে' : 'Camera turned OFF', 'info');
     } else {
-      setIsCameraOn(true);
-      await requestCameraPermission(videoQuality, selectedCameraId, selectedMicId, true, isMicOn);
-      showToast('Camera turned ON', 'success');
+      const s = await requestCameraPermission(videoQuality, selectedCameraId, selectedMicId, true, isMicOn);
+      if (s && s.getVideoTracks().length > 0) {
+        setIsCameraOn(true);
+        showToast(lang === 'bn' ? 'ক্যামেরা চালু করা হয়েছে' : 'Camera turned ON', 'success');
+      } else {
+        setIsCameraOn(false);
+      }
     }
   };
 
   // Microphone ON/OFF toggle
   const toggleMic = async () => {
+    if (activeInstagramCall) {
+      window.dispatchEvent(new CustomEvent('orio-ai-call-control', { detail: { control: 'toggle-mute' } }));
+      return;
+    }
     if (isMicOn) {
       if (streamRef.current) {
         streamRef.current.getAudioTracks().forEach((track) => {
@@ -1394,17 +2243,23 @@ export default function App() {
         });
       }
       setIsMicOn(false);
-      showToast('Microphone muted', 'info');
+      showToast(lang === 'bn' ? 'মাইক মিউট করা হয়েছে' : 'Microphone muted', 'info');
     } else {
-      setIsMicOn(true);
       if (streamRef.current && streamRef.current.getAudioTracks().length > 0) {
         streamRef.current.getAudioTracks().forEach((track) => {
           track.enabled = true;
         });
+        setIsMicOn(true);
+        showToast(lang === 'bn' ? 'মাইক চালু করা হয়েছে' : 'Microphone unmuted', 'success');
       } else {
-        await requestCameraPermission(videoQuality, selectedCameraId, selectedMicId, isCameraOn, true);
+        const s = await requestCameraPermission(videoQuality, selectedCameraId, selectedMicId, isCameraOn, true);
+        if (s && s.getAudioTracks().length > 0) {
+          setIsMicOn(true);
+          showToast(lang === 'bn' ? 'মাইক চালু করা হয়েছে' : 'Microphone unmuted', 'success');
+        } else {
+          setIsMicOn(false);
+        }
       }
-      showToast('Microphone unmuted', 'success');
     }
   };
 
@@ -1472,23 +2327,61 @@ export default function App() {
   };
 
   const switchCamera = async () => {
-    const newFacing = facingMode === 'user' ? 'environment' : 'user';
+    if (activeInstagramCall) {
+      window.dispatchEvent(new CustomEvent('orio-ai-call-control', { detail: { control: 'switch-camera' } }));
+      return;
+    }
+    const newFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
+    const currentDeviceId = streamRef.current?.getVideoTracks()[0]?.getSettings?.().deviceId || selectedCameraId;
     setFacingMode(newFacing);
-    setSelectedCameraId('');
-    if (isCameraOn) {
+
+    if (!isCameraOn) {
+      setSelectedCameraId('');
+      showToast(
+        lang === 'bn'
+          ? `${newFacing === 'user' ? 'সামনের (Front)' : 'পিছনের (Back)'} ক্যামেরা নির্বাচন করা হয়েছে`
+          : `Selected ${newFacing === 'user' ? 'Front' : 'Back'} camera`,
+        'info'
+      );
+      return;
+    }
+
+    // Try facingMode first with explicit facingOverride (avoids stale React closure)
+    let nextCamId = '';
+    let s = await requestCameraPermission(videoQuality, '', selectedMicId, true, isMicOn, true, newFacing);
+    const gotDeviceId = s?.getVideoTracks()[0]?.getSettings?.().deviceId;
+
+    // Fallback for laptops/tablets with multiple cameras where facingMode does not switch devices
+    if ((!s || s.getVideoTracks().length === 0 || (currentDeviceId && gotDeviceId === currentDeviceId)) && navigator.mediaDevices?.enumerateDevices) {
       try {
-        const mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: newFacing },
-          audio: isMicOn,
-        });
-        if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
-        setStream(mediaStream);
-        if (localVideoRef.current) localVideoRef.current.srcObject = mediaStream;
-        showToast(`Switched to ${newFacing === 'user' ? 'Front' : 'Back'} camera`, 'info');
-      } catch (err) {
-        console.error('Switch camera error:', err);
-        showToast('Unable to switch camera on this device.', 'error');
-      }
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+        if (cams.length >= 2) {
+          const curIdx = cams.findIndex((c) => c.deviceId === currentDeviceId);
+          nextCamId = cams[(curIdx + 1) % cams.length].deviceId;
+          const cycled = await requestCameraPermission(videoQuality, nextCamId, selectedMicId, true, isMicOn, true, newFacing);
+          if (cycled && cycled.getVideoTracks().length > 0) {
+            s = cycled;
+          }
+        }
+      } catch {}
+    }
+
+    setSelectedCameraId(nextCamId);
+    if (s && s.getVideoTracks().length > 0) {
+      showToast(
+        lang === 'bn'
+          ? `${newFacing === 'user' ? 'সামনের (Front)' : 'পিছনের (Back)'} ক্যামেরা চালু হয়েছে`
+          : `Switched to ${newFacing === 'user' ? 'Front' : 'Back'} camera`,
+        'success'
+      );
+    } else {
+      showToast(
+        lang === 'bn'
+          ? 'এই ডিভাইসে অন্য ক্যামেরা পাওয়া যায়নি।'
+          : 'Unable to switch camera on this device.',
+        'error'
+      );
     }
   };
 
@@ -1509,16 +2402,28 @@ export default function App() {
 
   const fetchMessages = async () => {
     const myId = user.email || user.userId || 'guest-user';
+    let deletedIds = new Set<string>();
+    try {
+      const raw = localStorage.getItem('oriolivecall_deleted_msg_ids');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) deletedIds = new Set(arr.map((x) => String(x)));
+      }
+    } catch {}
     try {
       const res = await fetch(`/api/messages/${encodeURIComponent(myId)}`);
       const contentType = res.headers.get("content-type");
       if (contentType && contentType.includes("application/json")) {
         const data = await res.json();
         if (Array.isArray(data)) {
-          setMessages(data);
+          setMessages(deletedIds.size > 0 ? data.filter((m: MessageItem) => !deletedIds.has(m.id)) : data);
         } else if (data && typeof data === 'object') {
-          if (Array.isArray(data.messages)) setMessages(data.messages);
-          if (Array.isArray(data.requests)) setMessageRequests(data.requests);
+          if (Array.isArray(data.messages)) {
+            setMessages(deletedIds.size > 0 ? data.messages.filter((m: MessageItem) => !deletedIds.has(m.id)) : data.messages);
+          }
+          if (Array.isArray(data.requests)) {
+            setMessageRequests(deletedIds.size > 0 ? data.requests.filter((m: MessageItem) => !deletedIds.has(m.id)) : data.requests);
+          }
           if (Array.isArray(data.onlineUserIds)) setOnlineUserIds(data.onlineUserIds);
           if (data.privacy) setMsgPrivacy(data.privacy);
         }
@@ -1566,6 +2471,88 @@ export default function App() {
         setModerationReports(await res.json());
       }
     } catch {}
+  };
+
+  const fetchContentPolicy = useCallback(async () => {
+    try {
+      const res = await fetch('/api/settings/content-policy');
+      if (res.ok) {
+        const data = await res.json();
+        setContentPolicy({
+          autoApproveContent: data.autoApproveContent !== false,
+          allowSensitiveContent: Boolean(data.allowSensitiveContent),
+          requireAgeWarning: Boolean(data.requireAgeWarning),
+          severeHarmProtection: true,
+          updatedAt: data.updatedAt,
+        });
+      }
+    } catch {}
+  }, []);
+
+  const handleToggleAutoApprove = async (enabled: boolean) => {
+    setSavingContentPolicy(true);
+    try {
+      const res = await fetch('/api/settings/content-policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoApproveContent: enabled }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setContentPolicy({
+          autoApproveContent: data.autoApproveContent !== false,
+          allowSensitiveContent: Boolean(data.allowSensitiveContent),
+          requireAgeWarning: Boolean(data.requireAgeWarning),
+          severeHarmProtection: true,
+          updatedAt: data.updatedAt,
+        });
+        showToast(
+          enabled
+            ? 'Auto-Approve enabled: regular uploads publish immediately.'
+            : 'Manual review enabled for newly uploaded videos.',
+          'success'
+        );
+      } else {
+        showToast('Failed to update auto-approve setting.', 'error');
+      }
+    } catch {
+      showToast('Network error updating auto-approve setting.', 'error');
+    } finally {
+      setSavingContentPolicy(false);
+    }
+  };
+
+  const handleToggleSensitiveContent = async (allow: boolean) => {
+    setSavingContentPolicy(true);
+    try {
+      const res = await fetch('/api/settings/content-policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowSensitiveContent: allow }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setContentPolicy({
+          autoApproveContent: data.autoApproveContent !== false,
+          allowSensitiveContent: Boolean(data.allowSensitiveContent),
+          requireAgeWarning: Boolean(data.requireAgeWarning),
+          severeHarmProtection: true,
+          updatedAt: data.updatedAt,
+        });
+        showToast(
+          allow
+            ? '18+ Sensitive Content enabled across your website.'
+            : 'Strict sensitive content filter turned ON.',
+          'success'
+        );
+      } else {
+        showToast('Failed to update content policy.', 'error');
+      }
+    } catch {
+      showToast('Network error updating content policy.', 'error');
+    } finally {
+      setSavingContentPolicy(false);
+    }
   };
 
   const fetchPromotions = useCallback(async () => {
@@ -1905,7 +2892,8 @@ export default function App() {
 
   useEffect(() => {
     fetchPromotions();
-  }, [fetchPromotions]);
+    fetchContentPolicy();
+  }, [fetchPromotions, fetchContentPolicy]);
 
   useEffect(() => {
     if (authStep === 'authenticated') {
@@ -1918,32 +2906,173 @@ export default function App() {
       fetchMyFriends();
       registerAndSyncProfileId(user, firebaseUser);
       searchProfilesDirectory('');
-      requestCameraPermission();
     }
   }, [authStep]);
 
-  // Socket.io connection + WebRTC + Mutual Match Acceptance + Gemini Live Audio Bridge
+  const collectMyAliases = useCallback(() => {
+    const placeholders = new Set(['guest-user', 'current-user', 'user@oriolivecall.com', 'anonymous']);
+    const raw = [
+      userIdentityRef.current.userId,
+      userIdentityRef.current.profileId,
+      userIdentityRef.current.uid,
+      userIdentityRef.current.email,
+    ];
+    const clean = new Set<string>();
+    for (const item of raw) {
+      const val = String(item || '').trim();
+      if (!val) continue;
+      if (placeholders.has(val.toLowerCase())) continue;
+      clean.add(val);
+    }
+    if (clean.size === 0) clean.add('guest-user');
+    return Array.from(clean);
+  }, []);
+
+  // Re-register all user aliases whenever identity changes (without dropping active socket/call)
   useEffect(() => {
-    const newSocket = io();
+    if (!socket || !socket.connected) return;
+    socket.emit('join-user-rooms', { userIds: collectMyAliases() });
+  }, [socket, user.userId, user.profileId, user.email, firebaseUser?.uid, firebaseUser?.email, collectMyAliases]);
+
+  // Socket.io connection + WebRTC + Mutual Match Acceptance + Direct Call Notifications + Gemini Live Audio Bridge
+  useEffect(() => {
+    const newSocket = io({
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 350,
+      reconnectionDelayMax: 2000,
+      randomizationFactor: 0.2,
+      timeout: 8000,
+      transports: ['websocket', 'polling'],
+    });
     setSocket(newSocket);
 
-    const myId = user.email || user.userId || 'guest-user';
-    newSocket.emit("join-room", myId);
+    const joinMyRooms = () => {
+      const aliases = collectMyAliases();
+      newSocket.emit('join-user-rooms', { userIds: aliases });
+    };
+
+    const handleSocketConnect = () => {
+      setSocketConnected(true);
+      joinMyRooms();
+    };
+    const handleSocketDisconnect = () => {
+      setSocketConnected(false);
+    };
+    const handleSocketError = () => {
+      setSocketConnected(false);
+    };
+
+    const myId = userIdentityRef.current.email || userIdentityRef.current.userId || 'guest-user';
+    if (newSocket.connected) {
+      setSocketConnected(true);
+      joinMyRooms();
+    }
+    newSocket.on('connect', handleSocketConnect);
+    newSocket.on('disconnect', handleSocketDisconnect);
+    newSocket.on('connect_error', handleSocketError);
+
+    newSocket.on('incoming-direct-call', (data: {
+      callId?: string;
+      fromUserId?: string;
+      fromProfileId?: string;
+      fromName?: string;
+      fromAvatar?: string;
+      callerSocketId?: string;
+      callType?: 'video' | 'audio';
+      ringtoneUrl?: string;
+      ringtoneTitle?: string;
+      ringtoneArtist?: string;
+      ringtoneClipStart?: number;
+      ringtoneClipEnd?: number;
+    }) => {
+      const incomingCallId = data?.callId || `CALL-${Date.now()}`;
+      if (activeInstagramCallRef.current) {
+        newSocket.emit('direct-call-decline', { callId: incomingCallId, reason: 'busy' });
+        return;
+      }
+      const callerName = data?.fromName || data?.fromProfileId || data?.fromUserId || 'OrioLiveCall User';
+      const callType: 'video' | 'audio' = data?.callType === 'audio' ? 'audio' : 'video';
+      startIncomingCall(
+        callerName,
+        data?.ringtoneUrl
+          ? {
+              url: data.ringtoneUrl,
+              title: data.ringtoneTitle,
+              artist: data.ringtoneArtist,
+              clipStart: typeof data.ringtoneClipStart === 'number' ? data.ringtoneClipStart : undefined,
+              clipEnd: typeof data.ringtoneClipEnd === 'number' ? data.ringtoneClipEnd : undefined,
+            }
+          : null
+      );
+      setActiveInstagramCall({
+        callId: incomingCallId,
+        partnerId: data?.fromUserId || data?.fromProfileId || '',
+        partnerName: callerName,
+        partnerProfileId: data?.fromProfileId || data?.fromUserId || 'ORI-USER',
+        partnerAvatar: data?.fromAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
+        callType,
+        isIncoming: true,
+        peerSocketId: data?.callerSocketId,
+        ringtoneUrl: data?.ringtoneUrl || undefined,
+        ringtoneTitle: data?.ringtoneTitle || undefined,
+        ringtoneArtist: data?.ringtoneArtist || undefined,
+        ringtoneClipStart: typeof data?.ringtoneClipStart === 'number' ? data.ringtoneClipStart : undefined,
+        ringtoneClipEnd: typeof data?.ringtoneClipEnd === 'number' ? data.ringtoneClipEnd : undefined,
+      });
+      showToast(`Incoming ${callType} call from ${callerName}!`, 'info');
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        try {
+          new Notification(`Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`, {
+            body: `${callerName} is calling you on OrioLiveCall`,
+            icon: data?.fromAvatar || undefined,
+            tag: incomingCallId,
+          });
+        } catch {}
+      }
+    });
 
     newSocket.on("presence-update", ({ onlineUserIds: ids }: { onlineUserIds: string[] }) => {
       if (Array.isArray(ids)) setOnlineUserIds(ids);
     });
 
+    newSocket.on("content-policy-updated", (data: {
+      allowSensitiveContent?: boolean;
+      requireAgeWarning?: boolean;
+      updatedAt?: string;
+    }) => {
+      if (data && typeof data.allowSensitiveContent === 'boolean') {
+        setContentPolicy((prev) => ({
+          ...prev,
+          allowSensitiveContent: Boolean(data.allowSensitiveContent),
+          requireAgeWarning:
+            typeof data.requireAgeWarning === 'boolean' ? data.requireAgeWarning : prev.requireAgeWarning,
+          updatedAt: data.updatedAt,
+        }));
+      }
+    });
+
     newSocket.on("new-message", (msg: MessageItem & { isRequest?: boolean }) => {
       if (msg.isRequest) {
-        setMessageRequests(prev => [msg, ...prev]);
+        setMessageRequests(prev => (prev.some(m => m.id === msg.id) ? prev : [msg, ...prev]));
         playNotificationSound();
       } else {
-        setMessages(prev => [msg, ...prev]);
-        if (msg.senderId !== myId) {
+        setMessages(prev => (prev.some(m => m.id === msg.id) ? prev : [msg, ...prev]));
+        if (msg.senderId !== myId && !msg.callLog) {
           playMessageReceivedSound();
         }
       }
+    });
+
+    newSocket.on("dm-message-deleted", ({ messageId }: { messageId: string }) => {
+      if (!messageId) return;
+      setMessages(prev => prev.filter(m => m.id !== messageId));
+      setMessageRequests(prev => prev.filter(m => m.id !== messageId));
+    });
+
+    newSocket.on("dm-reaction-updated", ({ messageId, reactions }: { messageId: string; reactions: Record<string, string[]> }) => {
+      if (!messageId) return;
+      setMessages(prev => prev.map(m => (m.id === messageId ? { ...m, reactions } : m)));
     });
 
     newSocket.on("match-proposed", (data: ProposedMatchInfo) => {
@@ -2047,6 +3176,12 @@ export default function App() {
       if (!pcRef.current) createPeerConnection(newSocket, sender);
       try {
         await pcRef.current?.setRemoteDescription(new RTCSessionDescription(offer));
+        if (pcRef.current && pendingIceCandidatesRef.current.length > 0) {
+          const queued = pendingIceCandidatesRef.current.splice(0, pendingIceCandidatesRef.current.length);
+          for (const c of queued) {
+            try { await pcRef.current.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+          }
+        }
         const answer = await pcRef.current?.createAnswer();
         await pcRef.current?.setLocalDescription(answer);
         newSocket.emit("webrtc-answer", { target: sender, answer });
@@ -2058,6 +3193,12 @@ export default function App() {
     newSocket.on("webrtc-answer", async ({ answer }) => {
       try {
         await pcRef.current?.setRemoteDescription(new RTCSessionDescription(answer));
+        if (pcRef.current && pendingIceCandidatesRef.current.length > 0) {
+          const queued = pendingIceCandidatesRef.current.splice(0, pendingIceCandidatesRef.current.length);
+          for (const c of queued) {
+            try { await pcRef.current.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+          }
+        }
       } catch (err) {
         console.error("Error handling WebRTC answer:", err);
       }
@@ -2065,8 +3206,11 @@ export default function App() {
 
     newSocket.on("webrtc-ice-candidate", async ({ candidate }) => {
       try {
-        if (candidate && pcRef.current) {
+        if (!candidate) return;
+        if (pcRef.current && pcRef.current.remoteDescription) {
           await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
+        } else {
+          pendingIceCandidatesRef.current.push(candidate);
         }
       } catch (err) {
         console.error("Error adding ICE candidate:", err);
@@ -2123,9 +3267,13 @@ export default function App() {
     });
 
     return () => {
+      newSocket.off('connect', handleSocketConnect);
+      newSocket.off('disconnect', handleSocketDisconnect);
+      newSocket.off('connect_error', handleSocketError);
+      setSocketConnected(false);
       newSocket.disconnect();
     };
-  }, [user.userId, user.email, preferences]);
+  }, [collectMyAliases]);
 
   // Start AI Global Talking Call
   const startAiGlobalCall = async () => {
@@ -2280,6 +3428,8 @@ export default function App() {
       setRemoteStream(event.streams[0]);
       if (remoteVideoRef.current) {
         remoteVideoRef.current.srcObject = event.streams[0];
+        remoteVideoRef.current.muted = !isSpeakerOnRef.current;
+        remoteVideoRef.current.play().catch(() => {});
       }
       evaluateNetworkRef.current();
     };
@@ -2290,15 +3440,67 @@ export default function App() {
       }
     };
 
+    const attemptIceRestart = async () => {
+      if (pcRef.current !== pc || pc.signalingState === 'closed') return;
+      if (iceRestartAttemptsRef.current >= 3) {
+        setChatState((prev) => (prev === 'connected' || prev === 'reconnecting' ? 'disconnected' : prev));
+        if (sessionId) sock.emit('session-status', { sessionId, status: 'disconnected' });
+        return;
+      }
+      iceRestartAttemptsRef.current += 1;
+      try {
+        setChatState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
+        if (sessionId) sock.emit('session-status', { sessionId, status: 'reconnecting' });
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+        const offer = await pc.createOffer({ iceRestart: true });
+        if (pcRef.current !== pc) return;
+        await pc.setLocalDescription(offer);
+        sock.emit("webrtc-offer", { target: partnerId, offer });
+      } catch {
+        if (iceRestartAttemptsRef.current >= 3) {
+          setChatState((prev) => (prev === 'connected' || prev === 'reconnecting' ? 'disconnected' : prev));
+          if (sessionId) sock.emit('session-status', { sessionId, status: 'disconnected' });
+        }
+      }
+    };
+
     pc.oniceconnectionstatechange = () => {
       const ice = pc.iceConnectionState;
       if (ice === 'connected' || ice === 'completed') {
+        if (iceRestartTimerRef.current !== null) {
+          window.clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
+        iceRestartAttemptsRef.current = 0;
         setChatState((prev) => (prev === 'reconnecting' || prev === 'connected' ? 'connected' : prev));
         if (sessionId) sock.emit('session-status', { sessionId, status: 'connected' });
-      } else if (ice === 'disconnected' || ice === 'checking') {
+      } else if (ice === 'disconnected') {
         setChatState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
         if (sessionId) sock.emit('session-status', { sessionId, status: 'reconnecting' });
-      } else if (ice === 'failed' || ice === 'closed') {
+        if (iceRestartTimerRef.current === null) {
+          iceRestartTimerRef.current = window.setTimeout(() => {
+            iceRestartTimerRef.current = null;
+            if (pcRef.current === pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+              void attemptIceRestart();
+            }
+          }, 2500);
+        }
+      } else if (ice === 'checking') {
+        setChatState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
+        if (sessionId) sock.emit('session-status', { sessionId, status: 'reconnecting' });
+      } else if (ice === 'failed') {
+        if (iceRestartTimerRef.current !== null) {
+          window.clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
+        void attemptIceRestart();
+      } else if (ice === 'closed') {
+        if (iceRestartTimerRef.current !== null) {
+          window.clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
         setChatState((prev) => (prev === 'connected' || prev === 'reconnecting' ? 'disconnected' : prev));
         if (sessionId) sock.emit('session-status', { sessionId, status: 'disconnected' });
       }
@@ -2327,8 +3529,24 @@ export default function App() {
   };
 
   const cleanupWebRTC = () => {
+    if (iceRestartTimerRef.current !== null) {
+      window.clearTimeout(iceRestartTimerRef.current);
+      iceRestartTimerRef.current = null;
+    }
+    iceRestartAttemptsRef.current = 0;
+    if (lastLowBandwidthRef.current) {
+      lastLowBandwidthRef.current = false;
+      window.dispatchEvent(new CustomEvent('orio-low-bandwidth', { detail: { low: false } }));
+    }
+    pendingIceCandidatesRef.current = [];
     if (pcRef.current) {
-      pcRef.current.close();
+      try {
+        pcRef.current.onicecandidate = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.close();
+      } catch {}
       pcRef.current = null;
     }
     setRemoteStream(null);
@@ -2336,6 +3554,42 @@ export default function App() {
       remoteVideoRef.current.srcObject = null;
     }
   };
+
+  const stopAllLocalMedia = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((tr) => {
+        try {
+          tr.enabled = false;
+          tr.stop();
+        } catch {}
+      });
+      streamRef.current = null;
+    }
+    if (screenShareStreamRef.current) {
+      screenShareStreamRef.current.getTracks().forEach((tr) => {
+        try {
+          tr.enabled = false;
+          tr.stop();
+        } catch {}
+      });
+      screenShareStreamRef.current = null;
+    }
+    setIsScreenSharingInCall(false);
+    setStream(null);
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupWebRTC();
+      stopAllLocalMedia();
+    };
+  }, [stopAllLocalMedia]);
 
   const startMatchingWithOverrides = async (overrides?: {
     name?: string;
@@ -2395,13 +3649,18 @@ export default function App() {
 
     setProposedMatch(null);
     setChatState('searching');
+    const canonicalUserGender = toCanonicalUserGender(activeGender);
+    const canonicalTargetGender = toCanonicalTargetGender(activeTargetGender);
     socket.emit("join-queue", {
       userId: myId,
       profileId: user.profileId,
       name: activeName,
       gender: activeGender,
+      userGender: canonicalUserGender,
+      callerGender: canonicalUserGender,
       country: user.country,
       targetGender: activeTargetGender,
+      preferredGender: canonicalTargetGender,
       targetCountry: preferences.targetCountry,
       mediaReady: true,
     });
@@ -2425,6 +3684,8 @@ export default function App() {
 
   const cancelMatching = () => {
     if (socket) socket.emit("leave-queue");
+    cleanupWebRTC();
+    stopAllLocalMedia();
     setProposedMatch(null);
     setChatState('idle');
   };
@@ -2444,13 +3705,18 @@ export default function App() {
     rttMs: networkStats.rttMs,
   });
 
-  const handleNextPerson = () => {
-    if (activeTab === 'chat' && callPageMode === 'free_connect') {
-      freeVideoSkipCountRef.current += 1;
-      if (freeVideoSkipCountRef.current >= 10 && !socialBarAdUnlocked) {
-        setSocialBarAdUnlocked(true);
-      }
+  const recordFreeVideoSkipOrNextClick = useCallback(() => {
+    if (activeTab !== 'chat' || callPageMode !== 'free_connect') return;
+    freeVideoSkipCountRef.current += 1;
+    if (freeVideoSkipCountRef.current >= 10) {
+      freeVideoSkipCountRef.current = 0;
+      setSocialBarAdUnlocked(true);
+      setFreeVideoAdTriggerCount((c) => c + 1);
     }
+  }, [activeTab, callPageMode]);
+
+  const handleNextPerson = () => {
+    recordFreeVideoSkipOrNextClick();
     const wasAiCall = chatState === 'ai-talking';
     skippingUntilRef.current = Date.now() + 1200;
     if (wasAiCall) {
@@ -2519,6 +3785,7 @@ export default function App() {
       }
       triggerEnterClickAnimation();
       if (chatState === 'idle') {
+        recordFreeVideoSkipOrNextClick();
         startMatching();
       } else {
         handleNextPersonRef.current();
@@ -2536,19 +3803,31 @@ export default function App() {
     activeInstagramCall,
     navOpen,
     triggerEnterClickAnimation,
+    recordFreeVideoSkipOrNextClick,
   ]);
 
   const handleEndCall = () => {
     const snapshot = buildCallFeedbackSnapshot('end_call');
     if (chatState === 'ai-talking') {
       stopAiGlobalCall();
-    } else if (socket) {
+    } else {
       cleanupWebRTC();
-      socket.emit("end-call");
+      if (socket) {
+        socket.emit("end-call");
+      }
     }
+    stopAllLocalMedia();
+    setCallMusicStopSignal((n) => n + 1);
+    setShowCallMusicDrawer(false);
+    wantsVideoFullscreenRef.current = false;
+    try {
+      localStorage.removeItem(CALL_VIDEO_FS_KEY);
+    } catch {}
+    setIsFullscreen(false);
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
+    freeVideoSkipCountRef.current = 0;
     setProposedMatch(null);
     setActiveSessionId(null);
     setChatState('idle');
@@ -2829,6 +4108,8 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    cleanupWebRTC();
+    stopAllLocalMedia();
     try {
       await signOutFirebase();
     } catch {}
@@ -2838,6 +4119,7 @@ export default function App() {
       JSON.stringify({ userId: user.userId, profileId: user.profileId })
     );
     localStorage.removeItem('oriolivecall_auth');
+    localStorage.removeItem(GOOGLE_LOGIN_COMPLETED_KEY);
     try { sessionStorage.removeItem('oriolivecall_visit_google_prompted'); } catch {}
     setAuthStep('welcome');
     setShowAutoGooglePrompt(true);
@@ -2896,21 +4178,97 @@ export default function App() {
       localStorage.setItem('oriolivecall_user', JSON.stringify(next));
       return next;
     });
+    const canonicalGender = toCanonicalUserGender(mappedGender);
+    const canonicalTarget = toCanonicalTargetGender(mappedTarget);
+    try {
+      localStorage.setItem('orio_user_gender', canonicalGender);
+      sessionStorage.setItem('orio_user_gender', canonicalGender);
+      localStorage.setItem('orio_target_gender', canonicalTarget);
+      sessionStorage.setItem('orio_target_gender', canonicalTarget);
+    } catch {}
     setPreferences((prev) => ({
       ...prev,
       targetGender: mappedTarget,
     }));
     localStorage.setItem('oriolivecall_auth', 'authenticated');
     setAuthStep('authenticated');
+    const selectedCallMode: 'video' | 'audio' = payload.callMode === 'audio' ? 'audio' : 'video';
+    try {
+      sessionStorage.setItem('oriolivecall_intended_call_mode', selectedCallMode);
+      localStorage.setItem(CALL_PAGE_LOCK_KEY, '1');
+    } catch {}
+    setCallPageMode('free_connect');
     setShowReferenceLoginModal(false);
     setActiveTab('chat');
     startMatchingWithOverrides({
       name: resolvedName,
       gender: mappedGender,
       targetGender: mappedTarget,
-      callMode: payload.callMode || 'video',
+      callMode: selectedCallMode,
     });
   };
+
+  const confirmExitCallPage = useCallback(() => {
+    setShowExitCallConfirm(false);
+    cleanupWebRTC();
+    stopAllLocalMedia();
+    setCallMusicStopSignal((n) => n + 1);
+    setShowCallMusicDrawer(false);
+    if (socket) {
+      if (chatState === 'searching') {
+        socket.emit('leave-queue');
+      } else if (chatState === 'connected' || chatState === 'reconnecting' || chatState === 'confirming') {
+        socket.emit('end-call');
+      }
+    }
+    setProposedMatch(null);
+    setActiveSessionId(null);
+    setPartnerInfo(null);
+    setChatState('idle');
+    wantsVideoFullscreenRef.current = false;
+    callPageLockedRef.current = false;
+    freeVideoSkipCountRef.current = 0;
+    setSocialBarAdUnlocked(false);
+    setIsFullscreen(false);
+    try {
+      localStorage.removeItem(CALL_PAGE_LOCK_KEY);
+      localStorage.removeItem(CALL_VIDEO_FS_KEY);
+      sessionStorage.removeItem('oriolivecall_session_state_v1');
+      sessionStorage.removeItem('oriolivecall_intended_call_mode');
+    } catch {}
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    const prevTab = tabHistoryRef.current.pop();
+    const targetTab: OrioTabId = prevTab && prevTab !== 'chat' ? prevTab : 'home';
+    activeTabRef.current = targetTab;
+    skipHistoryPushRef.current = true;
+    setActiveTabRaw(targetTab);
+    try {
+      const basePath = window.location.pathname === PRIVACY_PAGE_PATH ? '/' : window.location.pathname;
+      window.history.replaceState(
+        { orioTab: targetTab },
+        '',
+        targetTab === 'privacy-policy'
+          ? `${basePath}${window.location.search}${PRIVACY_PAGE_HASH}`
+          : `${basePath}${window.location.search}`
+      );
+    } catch {}
+    setTimeout(() => {
+      skipHistoryPushRef.current = false;
+    }, 0);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [socket, chatState, stopAllLocalMedia]);
+
+  const requestExitCallPage = useCallback(() => {
+    // Ignore delayed/ghost taps right after closing an ad overlay or returning from an ad tab
+    if (Date.now() - lastAdReturnAtRef.current < 900) {
+      return;
+    }
+    setShowExitCallConfirm(true);
+  }, []);
 
   const handleGoBack = useCallback(() => {
     if (navOpen) {
@@ -2941,9 +4299,26 @@ export default function App() {
       setShowReferenceLoginModal(false);
       return;
     }
+    if (activeTabRef.current === 'chat') {
+      requestExitCallPage();
+      return;
+    }
     const prevTab = tabHistoryRef.current.pop();
+    const nextTab = prevTab || 'home';
     skipHistoryPushRef.current = true;
-    setActiveTabRaw(prevTab || 'home');
+    setActiveTabRaw(nextTab);
+    try {
+      if (typeof window !== 'undefined') {
+        const basePath = window.location.pathname === PRIVACY_PAGE_PATH ? '/' : window.location.pathname;
+        window.history.replaceState(
+          { orioTab: nextTab },
+          '',
+          nextTab === 'privacy-policy'
+            ? `${basePath}${window.location.search}${PRIVACY_PAGE_HASH}`
+            : `${basePath}${window.location.search}`
+        );
+      }
+    } catch {}
     setTimeout(() => {
       skipHistoryPushRef.current = false;
     }, 0);
@@ -2958,10 +4333,418 @@ export default function App() {
     selectedProfileForModal,
     reportModalTarget,
     showReferenceLoginModal,
+    requestExitCallPage,
   ]);
 
+  // Keep refs synchronized so event listeners never read stale closures
   useEffect(() => {
+    activeTabRef.current = activeTab;
+    callPageLockedRef.current = activeTab === 'chat';
+  }, [activeTab]);
+
+  useEffect(() => {
+    hasActiveCallRef.current =
+      Boolean(activeInstagramCall) ||
+      chatState === 'connected' ||
+      chatState === 'reconnecting' ||
+      chatState === 'searching' ||
+      chatState === 'confirming' ||
+      chatState === 'ai-talking';
+  }, [activeInstagramCall, chatState]);
+
+  const handleOrioAiAction = useCallback(
+    (action: OrioUiAction, rawUserText?: string) => {
+      if (action.type === 'navigate') {
+        const sub = action.subMode;
+        if (action.tab === 'chat' && (sub === 'audio' || sub === 'video')) {
+          // Navigate safely to Audio Call or Video Call view inside app — NEVER trigger Smart Link or Push ads
+          try {
+            sessionStorage.setItem('oriolivecall_intended_call_mode', sub);
+            localStorage.setItem(CALL_PAGE_LOCK_KEY, '1');
+          } catch {}
+          setCallPageMode('free_connect');
+          setActiveTab('chat');
+          if (sub === 'audio' && isCameraOn) {
+            void toggleCamera();
+          } else if (sub === 'video' && !isCameraOn) {
+            void toggleCamera();
+          }
+          showToast(
+            sub === 'audio' ? 'Opened Audio Call view' : 'Opened Video Call view',
+            'success'
+          );
+          return;
+        }
+        if (sub === 'call_logs' || action.tab === 'call_logs') {
+          setActiveTab('messages');
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('orio-ai-open-call-logs'));
+          }, 80);
+          return;
+        }
+        if (sub === 'ringtone_picker' || action.tab === 'ringtone_picker') {
+          if (activeInstagramCall) {
+            window.dispatchEvent(
+              new CustomEvent('orio-ai-call-control', {
+                detail: { control: 'open-ringtone-picker' },
+              })
+            );
+          } else {
+            setActiveTab('settings');
+            window.setTimeout(() => {
+              document.getElementById('orio-ringtone-picker')?.scrollIntoView({
+                behavior: 'smooth',
+                block: 'center',
+              });
+            }, 140);
+          }
+          return;
+        }
+        setActiveTab(action.tab as OrioTabId);
+        return;
+      }
+
+      if (action.type === 'theme') {
+        setThemeMode((prev) => {
+          if (action.mode === 'light') return 'light';
+          if (action.mode === 'dark') return 'dark';
+          return prev === 'dark' ? 'light' : 'dark';
+        });
+        showToast(
+          action.mode === 'light'
+            ? 'Light Mode enabled'
+            : action.mode === 'dark'
+            ? 'Dark Mode enabled'
+            : 'Theme switched',
+          'success'
+        );
+        return;
+      }
+
+      if (action.type === 'media') {
+        if (activeInstagramCall) {
+          window.dispatchEvent(
+            new CustomEvent('orio-ai-call-control', { detail: { control: action.control } })
+          );
+          return;
+        }
+        if (action.control === 'mute' && isMicOn) void toggleMic();
+        else if (action.control === 'unmute' && !isMicOn) void toggleMic();
+        else if (action.control === 'toggle-mute') void toggleMic();
+        else if (action.control === 'camera-off' && isCameraOn) void toggleCamera();
+        else if (action.control === 'camera-on' && !isCameraOn) void toggleCamera();
+        else if (action.control === 'toggle-camera') void toggleCamera();
+        return;
+      }
+
+      if (action.type === 'open_multi_select') {
+        setActiveTab('messages');
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('orio-ai-open-multi-select'));
+        }, 80);
+        showToast('Opened Multi-Select toolbar', 'success');
+        return;
+      }
+
+      if (action.type === 'open_ringtone_picker') {
+        if (activeInstagramCall) {
+          window.dispatchEvent(
+            new CustomEvent('orio-ai-call-control', {
+              detail: { control: 'open-ringtone-picker' },
+            })
+          );
+        } else {
+          setActiveTab('settings');
+          window.setTimeout(() => {
+            document.getElementById('orio-ringtone-picker')?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'center',
+            });
+          }, 140);
+        }
+        return;
+      }
+
+      if (action.type === 'fill_field') {
+        const val = action.value.trim();
+        if (!val) return;
+        if (action.field === 'friend_search' || action.field === 'search') {
+          setActiveTab('messages');
+          window.setTimeout(() => {
+            window.dispatchEvent(
+              new CustomEvent('orio-ai-fill-search', {
+                detail: { target: 'friend_search', value: val },
+              })
+            );
+          }, 80);
+        } else if (action.field === 'profile_search') {
+          setActiveTab('profile');
+          void searchProfilesDirectory(val);
+        } else if (action.field === 'direct_friend_id') {
+          setCallPageMode('private_friend');
+          setDirectFriendIdInput(val);
+          setActiveTab('chat');
+        } else if (action.field === 'display_name') {
+          setUser((prev) => {
+            const next = { ...prev, name: val };
+            try {
+              localStorage.setItem('oriolivecall_user', JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          showToast(`Display name updated to ${val}`, 'success');
+        }
+        return;
+      }
+
+      if (action.type === 'close_page') {
+        // Strict safety guard: only attempt closing if user explicitly commanded closing the page
+        if (!rawUserText || !isExplicitClosePageCommand(rawUserText)) {
+          return;
+        }
+        const closed = attemptExplicitPageCloseSafely();
+        if (!closed) {
+          showToast(
+            lang === 'bn'
+              ? 'ব্রাউজারের নিরাপত্তার কারণে এই ট্যাবটি স্ক্রিপ্ট দিয়ে বন্ধ করা যায়নি—আপনার কল ও সেশন নিরাপদ আছে।'
+              : 'Browser security blocked closing this tab automatically — your active session stays safe.',
+            'info'
+          );
+        }
+      }
+    },
+    [
+      activeInstagramCall,
+      isCameraOn,
+      isMicOn,
+      lang,
+      searchProfilesDirectory,
+      setActiveTab,
+      showToast,
+      toggleCamera,
+      toggleMic,
+    ]
+  );
+
+  // Persist active UI/call room state across sessionStorage, localStorage, and URL hash
+  // so closing an ad, reloading, or pressing Back never drops the Free Video Connect page.
+  useEffect(() => {
+    try {
+      const intendedCallMode =
+        sessionStorage.getItem('oriolivecall_intended_call_mode') === 'audio' ? 'audio' : 'video';
+      sessionStorage.setItem(
+        'oriolivecall_session_state_v1',
+        JSON.stringify({
+          activeTab,
+          callPageMode,
+          callMode: intendedCallMode,
+          chatState,
+          hasActiveDirectCall: Boolean(activeInstagramCall),
+          savedAt: Date.now(),
+        })
+      );
+      localStorage.setItem(CALL_PAGE_MODE_KEY, callPageMode);
+      if (activeTab === 'chat') {
+        localStorage.setItem(CALL_PAGE_LOCK_KEY, '1');
+      }
+    } catch {}
+  }, [activeTab, callPageMode, chatState, activeInstagramCall]);
+
+  // Lock viewport strictly to 100vw x 100dvh ONLY on the dedicated Free Video Call page,
+  // preserving the exact original Homepage layout and natural scrolling on all other pages.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('orio-call-fullscreen', activeTab === 'chat');
+    if (activeTab === 'chat' && typeof window !== 'undefined') {
+      try {
+        if (window.location.hash !== CALL_PAGE_HASH) {
+          window.history.replaceState({ orioTab: 'chat', liveCallLocked: true }, '', CALL_PAGE_HASH);
+        }
+        // Double history sentinel so even a double Back triggered by an ad keeps the call page open
+        window.history.pushState({ orioTab: 'chat', liveCallLocked: true, guard: 1 }, '', CALL_PAGE_HASH);
+      } catch {}
+    } else {
+      wantsVideoFullscreenRef.current = false;
+      setIsFullscreen(false);
+    }
+    return () => {
+      document.documentElement.classList.remove('orio-call-fullscreen');
+    };
+  }, [activeTab]);
+
+  // Safe first-gesture fullscreen trigger on the Free Video Connect page (silent no-op on iOS Safari)
+  useEffect(() => {
+    if (activeTab !== 'chat') return;
+    const handleFirstTap = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, select, textarea, iframe')) return;
+      void tryRequestAppFullscreen();
+    };
+    window.addEventListener('pointerdown', handleFirstTap, { once: true, passive: true });
+    return () => window.removeEventListener('pointerdown', handleFirstTap);
+  }, [activeTab]);
+
+  // Keep active call page & fullscreen intact across ads, focus switches, bfcache, hash changes, and Back
+  useEffect(() => {
+    const restoreSessionOnReturn = () => {
+      try {
+        const isLockedByStorage = localStorage.getItem(CALL_PAGE_LOCK_KEY) === '1';
+        const isLockedByHash = typeof window !== 'undefined' && window.location.hash === CALL_PAGE_HASH;
+        const saved = sessionStorage.getItem('oriolivecall_session_state_v1');
+        const parsed = saved
+          ? (JSON.parse(saved) as {
+              activeTab?: OrioTabId;
+              callPageMode?: 'free_connect' | 'private_friend';
+            })
+          : null;
+
+        if (isLockedByStorage || isLockedByHash || parsed?.activeTab === 'chat') {
+          if (activeTabRef.current !== 'chat') {
+            setActiveTabRaw('chat');
+          }
+          if (typeof document !== 'undefined') {
+            document.documentElement.classList.add('orio-call-fullscreen');
+          }
+          if (typeof window !== 'undefined' && window.location.hash !== CALL_PAGE_HASH) {
+            window.history.replaceState({ orioTab: 'chat', liveCallLocked: true }, '', CALL_PAGE_HASH);
+          }
+          if (localStorage.getItem(CALL_VIDEO_FS_KEY) === '1') {
+            wantsVideoFullscreenRef.current = true;
+            setIsFullscreen(true);
+          }
+        } else if (
+          typeof window !== 'undefined' &&
+          (window.location.pathname === PRIVACY_PAGE_PATH || window.location.hash === PRIVACY_PAGE_HASH)
+        ) {
+          if (activeTabRef.current !== 'privacy-policy') {
+            setActiveTabRaw('privacy-policy');
+          }
+        } else if (parsed?.activeTab && activeTabRef.current === 'home' && parsed.activeTab !== 'home') {
+          setActiveTabRaw(parsed.activeTab);
+        }
+
+        const savedMode = localStorage.getItem(CALL_PAGE_MODE_KEY);
+        if (savedMode === 'private_friend' || savedMode === 'free_connect') {
+          setCallPageMode(savedMode);
+        } else if (parsed?.callPageMode) {
+          setCallPageMode(parsed.callPageMode);
+        }
+      } catch {}
+
+      unlockAudioEngine();
+      if (socket && !socket.connected) {
+        try {
+          socket.connect();
+        } catch {}
+      }
+      if (localVideoRef.current && localVideoRef.current.paused && localVideoRef.current.srcObject) {
+        localVideoRef.current.play().catch(() => {});
+      }
+      if (remoteVideoRef.current && remoteVideoRef.current.paused && remoteVideoRef.current.srcObject) {
+        remoteVideoRef.current.play().catch(() => {});
+      }
+    };
+
+    const orioRecoverView = () => {
+      try {
+        if (typeof document !== 'undefined') {
+          const rootEl = document.getElementById('root');
+          const mainEl = document.querySelector('main');
+          const callShells = Array.from(
+            document.querySelectorAll<HTMLElement>('.orio-call-shell, .orio-scroll-container')
+          );
+          const targets: HTMLElement[] = [
+            document.documentElement,
+            document.body,
+            ...(rootEl ? [rootEl] : []),
+            ...(mainEl instanceof HTMLElement ? [mainEl] : []),
+            ...callShells,
+          ];
+          for (const el of targets) {
+            if (el.style.opacity === '0') el.style.removeProperty('opacity');
+            if (el.style.display === 'none') el.style.removeProperty('display');
+            if (el.style.visibility === 'hidden') el.style.removeProperty('visibility');
+            if (el.style.pointerEvents === 'none') el.style.removeProperty('pointer-events');
+            if (el.style.height === '0px') el.style.removeProperty('height');
+          }
+        }
+      } catch {}
+      restoreSessionOnReturn();
+    };
+
+    try {
+      (window as Window & { orioRecoverView?: () => void }).orioRecoverView = orioRecoverView;
+    } catch {}
+
+    const onVisibilityChange = () => {
+      lastAdReturnAtRef.current = Date.now();
+      if (document.visibilityState === 'visible') {
+        orioRecoverView();
+      }
+    };
+    const onWindowFocus = () => {
+      lastAdReturnAtRef.current = Date.now();
+      orioRecoverView();
+    };
+    const onWindowBlur = () => {
+      lastAdReturnAtRef.current = Date.now();
+    };
+    const onPageShow = () => {
+      lastAdReturnAtRef.current = Date.now();
+      orioRecoverView();
+    };
+    const onViewportResize = () => {
+      orioRecoverView();
+    };
+    const onHashChange = () => {
+      if (callPageLockedRef.current && window.location.hash !== CALL_PAGE_HASH) {
+        try {
+          window.history.replaceState({ orioTab: 'chat', liveCallLocked: true }, '', CALL_PAGE_HASH);
+        } catch {}
+      } else if (
+        !callPageLockedRef.current &&
+        (window.location.pathname === PRIVACY_PAGE_PATH || window.location.hash === PRIVACY_PAGE_HASH)
+      ) {
+        setActiveTabRaw('privacy-policy');
+        return;
+      }
+      orioRecoverView();
+    };
+
     const onPopState = () => {
+      let lockedByStorage = false;
+      try {
+        lockedByStorage = localStorage.getItem(CALL_PAGE_LOCK_KEY) === '1';
+      } catch {}
+      const stayInCallPage =
+        lockedByStorage ||
+        callPageLockedRef.current ||
+        activeTabRef.current === 'chat' ||
+        hasActiveCallRef.current;
+
+      if (stayInCallPage) {
+        lastAdReturnAtRef.current = Date.now();
+        // Never kick users out of the dedicated Video Call page on browser Back or ads —
+        // only leave when the user explicitly confirms Exit!
+        try {
+          window.history.pushState({ orioTab: 'chat', liveCallLocked: true }, '', CALL_PAGE_HASH);
+        } catch {}
+        orioRecoverView();
+        return;
+      }
+
+      if (
+        typeof window !== 'undefined' &&
+        (window.location.pathname === PRIVACY_PAGE_PATH || window.location.hash === PRIVACY_PAGE_HASH)
+      ) {
+        skipHistoryPushRef.current = true;
+        setActiveTabRaw('privacy-policy');
+        setTimeout(() => {
+          skipHistoryPushRef.current = false;
+        }, 0);
+        return;
+      }
+
       const prevTab = tabHistoryRef.current.pop();
       skipHistoryPushRef.current = true;
       setActiveTabRaw(prevTab || 'home');
@@ -2971,43 +4754,108 @@ export default function App() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (callPageLockedRef.current || hasActiveCallRef.current) {
+          // Do not close the dedicated call page via Escape key (ads also trigger Escape)
+          lastAdReturnAtRef.current = Date.now();
+          return;
+        }
         handleGoBack();
       }
     };
     window.addEventListener('popstate', onPopState);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('resize', onViewportResize);
+    window.addEventListener('hashchange', onHashChange);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (vv) {
+      vv.addEventListener('resize', onViewportResize);
+      vv.addEventListener('scroll', onViewportResize);
+    }
     return () => {
       window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('hashchange', onHashChange);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown);
+      if (vv) {
+        vv.removeEventListener('resize', onViewportResize);
+        vv.removeEventListener('scroll', onViewportResize);
+      }
+      try {
+        delete (window as Window & { orioRecoverView?: () => void }).orioRecoverView;
+      } catch {}
     };
-  }, [handleGoBack]);
+  }, [handleGoBack, socket]);
 
-  // SPLASH LOADING SCREEN WITH PERFECTLY SIZED APP LOGO
+  // PREMIUM COLOR-ANIMATED SPLASH LOADING SCREEN (Strictly clipped transparent logo, vibrant ambient aura)
   if (isInitializing) {
     return (
-      <div className="fixed inset-0 z-50 bg-[#05060f] flex flex-col items-center justify-center p-6 space-y-6">
-        <div className="relative">
-          <div className="w-72 sm:w-96 h-36 sm:h-44 rounded-3xl overflow-hidden bg-[#05060f] border border-purple-500/40 shadow-2xl shadow-purple-600/40 flex items-center justify-center">
-            <img
-              src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-              alt="OrioLiveCall App Logo"
-              className="w-full h-full object-cover object-center"
+      <div className="fixed inset-0 z-50 bg-[#F8FAFC] dark:bg-[#020617] overflow-hidden flex flex-col items-center justify-center p-6 transition-colors">
+        {/* Vibrant GPU-accelerated aurora color backdrop (far outside logo contour) */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+          <div className="absolute -top-24 -left-24 w-80 h-80 sm:w-[28rem] sm:h-[28rem] rounded-full bg-violet-500/25 dark:bg-violet-600/30 blur-3xl animate-splash-aurora-1" />
+          <div className="absolute -bottom-28 -right-20 w-80 h-80 sm:w-[30rem] sm:h-[30rem] rounded-full bg-cyan-400/25 dark:bg-cyan-500/25 blur-3xl animate-splash-aurora-2" />
+          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-72 h-72 sm:w-[26rem] sm:h-[26rem] rounded-full bg-pink-400/20 dark:bg-fuchsia-600/20 blur-3xl animate-splash-aurora-3" />
+        </div>
+
+        {/* Center orbital stage (rings sit cleanly outside the strictly clipped logo) */}
+        <div className="relative flex items-center justify-center w-44 h-44 sm:w-52 sm:h-52">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 rounded-full p-[2.5px] opacity-85 splash-conic-ring animate-splash-ring"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-3 rounded-full border border-dashed border-violet-500/35 dark:border-cyan-400/35 animate-splash-ring-reverse"
+          />
+          <div className="relative flex items-center justify-center w-28 h-28 sm:w-32 sm:h-32 overflow-hidden bg-transparent border-0 shadow-none animate-splash-core">
+            <BrandMark
+              size="xl"
+              alt="OrioLiveCall"
+              animated={true}
             />
           </div>
-          <div className="absolute -inset-2 rounded-[28px] border border-purple-500/25 animate-pulse pointer-events-none" />
         </div>
-        <div className="w-56 h-1.5 bg-slate-900 rounded-full overflow-hidden border border-purple-500/20">
-          <div className="w-full h-full bg-gradient-to-r from-purple-600 via-violet-500 to-blue-500 animate-pulse" />
+
+        {/* Animated gradient wordmark, status pill, and multi-tone shimmer progress bar */}
+        <div className="relative z-10 mt-7 flex flex-col items-center gap-4 animate-splash-fade-up bg-transparent">
+          <div className="text-center space-y-2 bg-transparent">
+            <div className="text-3xl sm:text-[34px] font-black font-['Outfit','Plus_Jakarta_Sans',sans-serif] tracking-[-0.03em] bg-gradient-to-r from-violet-700 via-fuchsia-600 to-cyan-600 dark:from-violet-300 dark:via-pink-300 dark:to-cyan-300 bg-clip-text text-transparent animate-splash-gradient-text">
+              {t.brand}
+            </div>
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-white/[0.08] border border-slate-200 dark:border-white/15 shadow-sm">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span className="text-xs font-bold text-[#0F172A] dark:text-slate-100 tracking-wide">
+                {lang === 'bn' ? 'লাইভ সংযোগ প্রস্তুত হচ্ছে...' : 'Preparing your live space...'}
+              </span>
+              <span className="inline-flex items-center gap-1 ml-0.5" aria-hidden="true">
+                <span className="w-1.5 h-1.5 rounded-full bg-violet-600 dark:bg-violet-400 animate-splash-dot-1" />
+                <span className="w-1.5 h-1.5 rounded-full bg-fuchsia-500 dark:bg-pink-400 animate-splash-dot-2" />
+                <span className="w-1.5 h-1.5 rounded-full bg-cyan-500 dark:bg-cyan-400 animate-splash-dot-3" />
+              </span>
+            </div>
+          </div>
+
+          <div className="relative w-56 sm:w-64 h-1.5 rounded-full bg-slate-200/90 dark:bg-white/[0.1] overflow-hidden shadow-inner">
+            <div className="absolute inset-y-0 left-0 w-3/5 rounded-full bg-gradient-to-r from-violet-600 via-fuchsia-500 to-cyan-500 animate-splash-shimmer" />
+          </div>
+          <p className="text-[11px] font-semibold text-[#334155] dark:text-slate-300 tracking-wide">
+            {lang === 'bn' ? 'ফ্রি এইচডি ভিডিও ও ভয়েস কলিং' : 'Free HD Global Video & Voice Calling'}
+          </p>
         </div>
-        <p className="text-[11px] text-purple-300/90 font-semibold tracking-widest uppercase">
-          Loading OrioLiveCall...
-        </p>
       </div>
     );
   }
 
   return (
-    <div className="flex-1 w-full max-w-full overflow-x-hidden bg-slate-950 text-slate-100 flex flex-col selection:bg-purple-600 selection:text-white">
+    <div className="min-h-[100dvh] min-h-[100vh] flex-1 w-full max-w-full overflow-x-hidden bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col selection:bg-purple-600 selection:text-white transition-colors duration-200 pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       
       {/* NON-BLOCKING TOAST NOTIFICATION */}
       {toast && (
@@ -3025,81 +4873,166 @@ export default function App() {
         </div>
       )}
 
-      {/* TOP BAR & UNIFIED MOBILE/DESKTOP NAVIGATION INTERFACE */}
-      <header className="flex flex-col gap-2.5 px-3 sm:px-6 py-2.5 sm:py-3.5 border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-md sticky top-0 z-50">
-        <div className="flex items-center justify-between gap-2 sm:gap-4 min-w-0">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+      {/* TOP BAR & UNIFIED MOBILE/DESKTOP NAVIGATION INTERFACE (Identical on PC & phone) */}
+      <header ref={headerRef} className="flex flex-col gap-2 px-3 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))] border-b border-[var(--border-subtle)] dark:border-white/[0.08] bg-white/95 dark:bg-[#05060f]/88 backdrop-blur-xl sticky top-0 z-50 shadow-[0_8px_30px_-18px_rgba(0,0,0,0.2)] dark:shadow-[0_8px_30px_-18px_rgba(0,0,0,0.85)] transition-colors duration-200">
+        <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0 max-w-5xl mx-auto w-full">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 relative z-10">
             {activeTab !== 'home' && (
               <button
                 type="button"
                 onClick={handleGoBack}
-                className="flex items-center gap-1 px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-bold shrink-0 transition-colors cursor-pointer"
+                className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.05] dark:hover:bg-white/[0.1] border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-100 text-[11px] font-semibold shrink-0 transition-colors cursor-pointer"
                 aria-label="Go Back"
                 title="Go Back / ফিরে যান"
               >
-                <ArrowLeft className="w-4 h-4 text-purple-300" />
-                <span>Back</span>
+                <ArrowLeft className="w-3.5 h-3.5 text-violet-600 dark:text-violet-300" />
+                <span className="hidden sm:inline">Back</span>
               </button>
             )}
 
             <button
               onClick={() => setNavOpen(!navOpen)}
-              className="flex items-center gap-2 sm:gap-3 group focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 rounded-xl p-1 min-w-0"
+              className="flex items-center gap-2 sm:gap-2.5 group focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 rounded-xl px-1 py-0.5 shrink-0 bg-transparent whitespace-nowrap"
               aria-label="Toggle Navigation Menu"
             >
-              <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-2xl overflow-hidden bg-[#05060f] border border-purple-500/40 flex items-center justify-center shadow-lg shadow-purple-500/30 group-hover:scale-105 transition-transform shrink-0">
-                <img
-                  src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-                  alt="OrioLiveCall Logo"
-                  className="w-[56.2222px] h-[44.2222px] -mr-[11px] -mt-[2px] -mb-[3px] pr-0 object-cover translate-x-[70%] scale-[2.65]"
-                />
-              </div>
-              <div className="text-left min-w-0">
-                <div className="flex items-center gap-1">
-                  <span className="text-base sm:text-xl font-extrabold tracking-tight bg-gradient-to-r from-white via-slate-200 to-purple-300 bg-clip-text text-transparent whitespace-nowrap truncate">
-                    {t.brand}
+              <BrandMark
+                size="sm"
+                alt="OrioLiveCall"
+              />
+              <div className="text-left shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-sm sm:text-[15px] font-extrabold font-['Outfit','Plus_Jakarta_Sans',sans-serif] tracking-tight text-[#0F172A] dark:text-white whitespace-nowrap shrink-0 leading-none">
+                    OrioLiveCall
                   </span>
-                  <span className="text-xs text-purple-400 group-hover:rotate-180 transition-transform shrink-0">
-                    {navOpen ? <X className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  <span className="text-xs text-[#334155] dark:text-violet-300 group-hover:text-[#0F172A] dark:group-hover:text-white transition-colors shrink-0">
+                    {navOpen ? <X className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                   </span>
-                </div>
-                <div className="hidden sm:block text-[10px] text-purple-400 font-medium tracking-wide truncate">
-                  {t.tagline}
                 </div>
               </div>
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap lg:flex-nowrap justify-end ml-auto min-w-0">
+            <div
+              className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-bold whitespace-nowrap shrink-0 transition-colors ${
+                !isBrowserOnline
+                  ? 'bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/70 dark:border-rose-500/45 dark:text-rose-300'
+                  : socketConnected
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/60 dark:border-emerald-500/40 dark:text-emerald-300'
+                  : 'bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/60 dark:border-amber-500/40 dark:text-amber-300'
+              }`}
+              title={
+                !isBrowserOnline
+                  ? 'You are offline / আপনি অফলাইনে আছেন'
+                  : socketConnected
+                  ? 'Connected live / অনলাইন'
+                  : 'Connecting to server / সংযোগ হচ্ছে'
+              }
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  !isBrowserOnline
+                    ? 'bg-rose-400'
+                    : socketConnected
+                    ? 'bg-emerald-400 animate-pulse'
+                    : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              <span>
+                {!isBrowserOnline
+                  ? lang === 'bn'
+                    ? 'অফলাইন'
+                    : 'Offline'
+                  : socketConnected
+                  ? lang === 'bn'
+                    ? 'অনলাইন'
+                    : 'Online'
+                  : '...'}
+              </span>
+            </div>
+            <div className="hidden sm:inline-flex shrink-0">
+              <LiveActivityCounter lang={lang} />
+            </div>
             <button
-              onClick={() => { setActiveTab('chat'); setCallPageMode('free_connect'); }}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-purple-600 via-pink-600 to-purple-600 hover:brightness-110 text-white text-xs font-bold shadow-lg shadow-purple-600/30 transition-all whitespace-nowrap"
+              onClick={() => { handleOpenFreeVideoConnect(); setCallPageMode('free_connect'); }}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 via-pink-600 to-purple-600 hover:brightness-110 text-white text-[11px] font-bold shadow-lg shadow-purple-600/30 transition-all whitespace-nowrap cursor-pointer"
               title="Free Video Connect & Friend Calling / ফ্রি ভিডিও কল"
             >
               <Video className="w-3.5 h-3.5 animate-pulse text-white" />
-              <span className="hidden sm:inline">Call Now</span>
-              <span className="sm:hidden">Call</span>
+              <span>Call</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleCamera()}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 cursor-pointer ${
+                isCameraOn
+                  ? 'bg-emerald-600 border-emerald-500 text-white hover:bg-emerald-500'
+                  : 'bg-slate-100 border-slate-300 text-[#0F172A] hover:bg-slate-200 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title={isCameraOn ? 'Turn Camera OFF / ক্যামেরা বন্ধ করুন' : 'Turn Camera ON / ক্যামেরা চালু করুন'}
+              aria-label={isCameraOn ? 'Turn Camera OFF' : 'Turn Camera ON'}
+            >
+              {isCameraOn ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleMic()}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 cursor-pointer ${
+                isMicOn
+                  ? 'bg-emerald-600 border-emerald-500 text-white hover:bg-emerald-500'
+                  : 'bg-slate-100 border-slate-300 text-[#0F172A] hover:bg-slate-200 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title={isMicOn ? 'Mute Mic / মাইক বন্ধ করুন' : 'Unmute Mic / মাইক চালু করুন'}
+              aria-label={isMicOn ? 'Mute Mic' : 'Unmute Mic'}
+            >
+              {isMicOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void switchCamera()}
+              className="p-1.5 rounded-lg border transition-colors shrink-0 cursor-pointer bg-slate-100 border-slate-300 text-[#0F172A] hover:bg-slate-200 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+              title={facingMode === 'user' ? 'Switch to Back Camera / পিছনের ক্যামেরা' : 'Switch to Front Camera / সামনের ক্যামেরা'}
+              aria-label="Switch Front or Back Camera"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCallMusicDrawer((prev) => !prev)}
+              className={`relative p-1.5 rounded-lg border transition-colors shrink-0 cursor-pointer ${
+                callMusicPlaying || showCallMusicDrawer
+                  ? 'bg-emerald-600 border-emerald-500 text-white'
+                  : 'bg-slate-100 border-slate-300 text-[#0F172A] hover:bg-slate-200 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title="My Music & Ringtone Player (All Pages, No Ads)"
+              aria-label="Open Music Player"
+            >
+              <Music className="w-3.5 h-3.5" />
+              {callMusicPlaying && (
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setThemeMode((m) => (m === 'dark' ? 'light' : 'dark'))}
+              className="p-1.5 rounded-lg border bg-slate-100 border-slate-300 text-amber-600 hover:bg-slate-200 dark:bg-slate-900 dark:border-slate-700 dark:text-amber-300 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
+              title={themeMode === 'dark' ? 'Switch to Light Mode / লাইট মোড' : 'Switch to Dark Mode / ডার্ক মোড'}
+              aria-label={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            >
+              {themeMode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
             <button
               type="button"
               onClick={toggleSoundMuted}
-              className={`p-2 rounded-lg border transition-colors shrink-0 ${
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
                 soundMuted
-                  ? 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-200'
-                  : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/50'
+                  ? 'bg-slate-100 border-[#CBD5E1] text-[#334155] hover:text-[#0F172A] dark:bg-slate-900 dark:border-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:border-emerald-500/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50'
               }`}
               title={soundMuted ? 'Unmute app sounds / সাউন্ড চালু করুন' : 'Mute app sounds / সাউন্ড মিউট করুন'}
               aria-label={soundMuted ? 'Unmute app sounds' : 'Mute app sounds'}
             >
-              {soundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-            <button
-              onClick={() => setActiveTab('privacy-policy')}
-              className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-950/50 border border-purple-500/40 text-xs font-semibold text-purple-200 hover:text-white hover:border-purple-400 transition-all"
-              title="Privacy Policy & Google Cookies Consent"
-            >
-              <Shield className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Privacy &amp; Cookies</span>
+              {soundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
             </button>
 
             {authStep === 'authenticated' ? (
@@ -3167,31 +5100,31 @@ export default function App() {
         {/* Unified Mobile + PC Quick Navigation Bar (Identical Interface on Phone & Desktop Browser) */}
         <nav
           aria-label="Primary Navigation"
-          className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-0.5 text-xs font-semibold text-slate-300"
+          className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-0.5 text-xs font-semibold text-slate-700 dark:text-slate-300"
         >
           <button
             onClick={() => setActiveTab('home')}
             className={`px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'home'
-                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
-                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+                ? 'bg-purple-600/15 dark:bg-purple-600/25 text-purple-900 dark:text-white font-bold border border-purple-400/50 dark:border-purple-500/40'
+                : 'text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:text-slate-950 dark:hover:text-white'
             }`}
           >
             {t.navHome}
           </button>
 
           <button
-            onClick={() => { setActiveTab('chat'); fetchMyFriends(); }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
+            onClick={() => { handleOpenFreeVideoConnect(); fetchMyFriends(); }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'chat'
                 ? 'bg-purple-600 text-white font-bold shadow-lg shadow-purple-600/30'
-                : 'text-purple-300 bg-purple-950/40 border border-purple-500/30 hover:bg-purple-900/40 hover:text-white'
+                : 'text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-500/30 hover:bg-purple-100 dark:hover:bg-purple-900/40 hover:text-purple-950 dark:hover:text-white'
             }`}
             title="Free Video Connect & Friend Video Call / ফ্রি ভিডিও কানেক্ট"
           >
-            <Video className="w-3.5 h-3.5 text-purple-300" />
+            <Video className="w-3.5 h-3.5 text-purple-600 dark:text-purple-300" />
             <span>{t.navChat}</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400"></span>
           </button>
 
           <button
@@ -3199,11 +5132,11 @@ export default function App() {
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'messages'
                 ? 'bg-pink-600 text-white font-bold shadow-lg shadow-pink-600/30'
-                : 'text-pink-300 bg-pink-950/30 border border-pink-500/30 hover:bg-pink-900/40 hover:text-white'
+                : 'text-pink-700 dark:text-pink-300 bg-pink-50 dark:bg-pink-950/30 border border-pink-200 dark:border-pink-500/30 hover:bg-pink-100 dark:hover:bg-pink-900/40 hover:text-pink-950 dark:hover:text-white'
             }`}
             title="Live All-Users Chat Box & Direct Messaging / সবার লাইভ চ্যাট বক্স"
           >
-            <MessageSquare className="w-3.5 h-3.5 text-pink-300" />
+            <MessageSquare className="w-3.5 h-3.5 text-pink-600 dark:text-pink-300" />
             <span>{t.navMessages}</span>
             {messageRequests.length > 0 && (
               <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-[9px] text-white font-bold">
@@ -3216,41 +5149,29 @@ export default function App() {
             onClick={() => { setActiveTab('friends'); fetchMyFriends(); }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'friends'
-                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
-                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+                ? 'bg-purple-600/15 dark:bg-purple-600/25 text-purple-900 dark:text-white font-bold border border-purple-400/50 dark:border-purple-500/40'
+                : 'text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:text-slate-950 dark:hover:text-white'
             }`}
           >
-            <Users className="w-3.5 h-3.5 text-emerald-400" />
+            <Users className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             <span>{t.navFriends}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('videos')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'videos'
-                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
-                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
-            }`}
-          >
-            <Play className="w-3.5 h-3.5 text-purple-300" />
-            <span>{t.navVideos}</span>
           </button>
 
           <button
             onClick={() => setActiveTab('profile')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'profile'
-                ? 'bg-purple-600/25 text-white font-bold border border-purple-500/40'
-                : 'text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white'
+                ? 'bg-purple-600/15 dark:bg-purple-600/25 text-purple-900 dark:text-white font-bold border border-purple-400/50 dark:border-purple-500/40'
+                : 'text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:text-slate-950 dark:hover:text-white'
             }`}
           >
-            <User className="w-3.5 h-3.5 text-slate-300" />
+            <User className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
             <span>{t.navProfile}</span>
           </button>
 
           <button
             onClick={() => setNavOpen((v) => !v)}
-            className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-slate-300 bg-slate-900/60 border border-slate-800 hover:text-white whitespace-nowrap shrink-0"
+            className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:text-slate-950 dark:hover:text-white whitespace-nowrap shrink-0"
           >
             <span>More</span>
             <ChevronDown className="w-3.5 h-3.5" />
@@ -3262,24 +5183,18 @@ export default function App() {
       {navOpen && (
         <div
           onClick={() => setNavOpen(false)}
-          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-sm flex justify-start p-3 sm:p-5"
+          className="fixed inset-0 z-50 bg-slate-900/40 dark:bg-slate-950/65 backdrop-blur-sm flex justify-start p-3 sm:p-5"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[320px] p-5 rounded-3xl bg-slate-900/98 backdrop-blur-xl border border-slate-800 shadow-2xl space-y-2 animate-in fade-in slide-in-from-left-4 duration-200 max-h-[90vh] overflow-y-auto self-start"
+            className="w-full max-w-[320px] p-5 rounded-3xl bg-white/95 dark:bg-[#070914]/94 backdrop-blur-2xl border border-slate-200 dark:border-white/[0.1] shadow-[0_24px_70px_-15px_rgba(0,0,0,0.35)] dark:shadow-[0_24px_70px_-15px_rgba(0,0,0,0.85)] space-y-2 animate-in fade-in slide-in-from-left-4 duration-200 max-h-[90vh] overflow-y-auto self-start"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg overflow-hidden bg-[#05060f] border border-purple-500/40 shrink-0">
-                  <img
-                    src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-                    alt="OrioLiveCall"
-                    className="w-full h-full object-cover translate-x-[70%] scale-[2.65]"
-                  />
-                </div>
-                <span className="text-xs font-bold text-purple-400 uppercase tracking-wider">OrioLiveCall Menu</span>
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/[0.08]">
+              <div className="flex items-center gap-2.5">
+                <BrandMark size="xs" alt="OrioLiveCall" />
+                <span className="text-xs font-bold font-['Outfit','Plus_Jakarta_Sans',sans-serif] text-slate-900 dark:text-white tracking-tight">{t.brand}</span>
               </div>
-              <button onClick={() => setNavOpen(false)} className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white">
+              <button onClick={() => setNavOpen(false)} className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-white/[0.12] transition-colors">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -3287,13 +5202,10 @@ export default function App() {
               {[
                 { id: 'home', label: t.navHome, icon: Home },
                 { id: 'chat', label: t.navChat, icon: Video },
-                { id: 'multiplayer', label: '5+ Multiplayer Lounge', icon: Radio },
                 { id: 'friends', label: t.navFriends, icon: UserPlus },
                 { id: 'videos', label: t.navVideos, icon: Play },
                 { id: 'community', label: t.navCommunity, icon: Users },
                 { id: 'messages', label: t.navMessages, icon: MessageSquare },
-                { id: 'shorts', label: t.navShorts, icon: Flame },
-                { id: 'live', label: t.navLive, icon: Radio },
                 { id: 'creators', label: 'Discover Profiles', icon: Compass },
                 { id: 'profile', label: t.navProfile, icon: User },
                 { id: 'notifications', label: t.navNotifs, icon: Bell },
@@ -3309,8 +5221,12 @@ export default function App() {
                   <button
                     key={item.id}
                     onClick={() => {
-                      setActiveTab(item.id as any);
                       setNavOpen(false);
+                      if (item.id === 'chat') {
+                        handleOpenFreeVideoConnect();
+                      } else {
+                        setActiveTab(item.id as any);
+                      }
                       if (item.id === 'admin') {
                         fetchModerationReports();
                         fetchPromotions();
@@ -3321,16 +5237,24 @@ export default function App() {
                       if (item.id === 'friends') fetchMyFriends();
                       if (item.id === 'messages') { setSelectedDmPeer(null); fetchMessages(); fetchMyFriends(); }
                     }}
-                    className={`flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium transition-all text-left ${activeTab === item.id ? 'bg-purple-600 text-white font-bold shadow-md' : 'text-slate-200 hover:bg-slate-800'}`}
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-xl border font-semibold transition-all text-left cursor-pointer ${
+                      activeTab === item.id
+                        ? 'bg-purple-600 border-purple-700 text-white font-bold shadow-md'
+                        : 'border-transparent text-[#0F172A] hover:bg-slate-100 hover:border-[#CBD5E1] dark:text-slate-200 dark:hover:bg-slate-800 dark:hover:border-slate-700'
+                    }`}
                   >
-                    <IconComp className="w-4 h-4 text-purple-400 shrink-0" />
+                    <IconComp
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === item.id ? 'text-white' : 'text-purple-700 dark:text-purple-400'
+                      }`}
+                    />
                     <span>{item.label}</span>
                   </button>
                 );
               })}
               <button
                 onClick={() => { setNavOpen(false); handleLogout(); }}
-                className="flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium text-rose-400 hover:bg-rose-950/40 transition-all text-left"
+                className="flex items-center gap-3 px-3 py-2.5 rounded-xl border border-transparent font-semibold text-rose-700 hover:bg-rose-50 hover:border-rose-200 dark:text-rose-400 dark:hover:bg-rose-950/40 transition-all text-left cursor-pointer"
               >
                 <LogOut className="w-4 h-4 shrink-0" />
                 <span>{t.navLogout}</span>
@@ -3343,11 +5267,11 @@ export default function App() {
       {/* MAIN CONTENT AREA (Clicking empty side gutter on sub-pages goes back cleanly) */}
       <main
         onClick={(e) => {
-          if (e.target === e.currentTarget && activeTab !== 'home') {
+          if (e.target === e.currentTarget && activeTab !== 'home' && activeTab !== 'chat') {
             handleGoBack();
           }
         }}
-        className="flex-1 flex flex-col w-full min-w-0"
+        className="orio-scroll-container flex-1 flex flex-col w-full min-w-0 min-h-0 pb-24"
       >
         
         {/* --- 1. HOME TAB WITH PERMANENT 16:9 PREVIEW, COOKIES UNDER PREVIEW, REFERENCE LOGIN, PRIVACY, BANNER & CAROUSEL --- */}
@@ -3392,14 +5316,7 @@ export default function App() {
               fetchMyFriends();
             }}
             onStartDirectCall={(peerId, peerName, callType, peerProfileId, peerAvatar) => {
-              setActiveInstagramCall({
-                partnerId: peerId,
-                partnerName: peerName || peerId,
-                partnerProfileId: peerProfileId || (peerId.startsWith('ORI-') ? peerId : 'ORI-100204'),
-                partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-                callType: callType || 'video',
-                isIncoming: false,
-              });
+              startDirectCall(peerId, peerName, callType || 'video', peerProfileId, peerAvatar);
             }}
             onNavigateTab={(tab) => {
               setActiveTab(tab as any);
@@ -3416,45 +5333,63 @@ export default function App() {
           />
         )}
 
-        {/* --- 2. CALLING PAGE (FREE VIDEO CONNECT & PRIVATE FRIEND CALL) --- */}
+        {/* --- 2. DEDICATED FULLSCREEN CALLING PAGE (FREE VIDEO CONNECT & PRIVATE FRIEND CALL) --- */}
         {activeTab === 'chat' && (
-          <div className="flex-1 flex flex-col">
+          <div className="orio-call-shell orio-scroll-container keep-dark fixed inset-0 z-[60] w-full min-h-[100dvh] h-[100dvh] overflow-y-auto overflow-x-hidden overscroll-none bg-slate-950 text-white flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
             <SocialBarAdLoader
               active={callPageMode === 'free_connect'}
               unlocked={socialBarAdUnlocked}
+              triggerCount={freeVideoAdTriggerCount}
             />
-            {/* Top Switcher: Free Video Connect vs Private Friend Call */}
-            <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-5 pb-2">
-              <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-xl">
-                <div className="flex flex-wrap items-center gap-2">
+            {/* Top Bar: Explicit Exit Call + Switcher (Free Video Connect vs Private Friend Call) */}
+            <div className="sticky top-0 z-40 bg-slate-950/95 backdrop-blur-xl border-b border-slate-800/90 px-3 sm:px-6 py-2.5 overflow-visible">
+              <div className="max-w-7xl mx-auto w-full min-w-0 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={requestExitCallPage}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-rose-600/80 border border-slate-700 hover:border-rose-500 text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
+                    title="Back to Homepage / হোমপেজে ফিরে যান"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back</span>
+                  </button>
+
+                  <div className="hidden sm:flex items-center gap-1.5 pr-1">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    <span className="text-xs font-extrabold tracking-tight text-white">Live Connect</span>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => setCallPageMode('free_connect')}
-                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
+                    className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                       callPageMode === 'free_connect'
                         ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-lg shadow-purple-600/30'
                         : 'text-slate-400 hover:text-white hover:bg-slate-800'
                     }`}
                   >
                     <Video className="w-4 h-4 text-purple-300" />
-                    <span>Free Video Connect (Global Random)</span>
+                    <span>Free Video Connect</span>
                     <span className="hidden sm:inline text-[10px] text-purple-200 font-normal">/ ফ্রি ভিডিও কানেক্ট</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => {
+                      freeVideoSkipCountRef.current = 0;
+                      setSocialBarAdUnlocked(false);
                       setCallPageMode('private_friend');
                       fetchMyFriends();
                     }}
-                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
+                    className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                       callPageMode === 'private_friend'
                         ? 'bg-gradient-to-r from-pink-600 to-purple-600 text-white shadow-lg shadow-pink-600/30'
                         : 'text-slate-400 hover:text-white hover:bg-slate-800'
                     }`}
                   >
                     <PhoneCall className="w-4 h-4 text-pink-300" />
-                    <span>Private Friend Call (Direct Video & Audio)</span>
+                    <span>Private Friend Call</span>
                     <span className="hidden sm:inline text-[10px] text-pink-200 font-normal">/ ফ্রেন্ড প্রাইভেট কল</span>
                   </button>
                 </div>
@@ -3463,7 +5398,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => { setActiveTab('messages'); fetchMessages(); fetchMyFriends(); }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-pink-950/40 border border-pink-500/30 text-pink-300 hover:text-white text-xs font-semibold"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-pink-950/40 border border-pink-500/30 text-pink-300 hover:text-white text-xs font-semibold cursor-pointer"
                   >
                     <MessageSquare className="w-3.5 h-3.5" />
                     <span>Open Messaging</span>
@@ -3695,9 +5630,9 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-6 p-6 max-w-7xl mx-auto w-full">
-                {/* Left Sidebar Controls */}
-                <div className="lg:col-span-1 space-y-6">
+              <div className="flex-1 flex flex-col gap-3 p-2.5 max-w-2xl mx-auto w-full">
+                {/* Setup & Preferences Controls (Always below Video Stage on PC & phone) */}
+                <div className="order-last space-y-3">
                   {/* Quick Shortcut to Private Friend Calling */}
                   <div className="p-3.5 rounded-2xl bg-gradient-to-r from-pink-950/40 via-purple-950/40 to-slate-900 border border-pink-500/30 flex items-center justify-between gap-2 shadow-lg">
                     <div className="min-w-0">
@@ -3758,8 +5693,11 @@ export default function App() {
                         <select
                           aria-label="Your gender"
                           value={user.gender}
-                          onChange={(e) => setUser((prev) => ({ ...prev, gender: e.target.value as 'girls' | 'boys' | 'other' }))}
-                          className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
+                          disabled={isCallActive}
+                          onChange={(e) => handleUpdateCanonicalGender(e.target.value as 'girls' | 'boys' | 'other')}
+                          className={`px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500 ${
+                            isCallActive ? 'opacity-60 cursor-not-allowed' : ''
+                          }`}
                         >
                           <option value="boys">Male</option>
                           <option value="girls">Female</option>
@@ -3768,8 +5706,11 @@ export default function App() {
                         <select
                           aria-label="Your years"
                           value={user.age}
+                          disabled={isCallActive}
                           onChange={(e) => setUser((prev) => ({ ...prev, age: Number(e.target.value) }))}
-                          className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500"
+                          className={`px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs focus:outline-none focus:border-purple-500 ${
+                            isCallActive ? 'opacity-60 cursor-not-allowed' : ''
+                          }`}
                         >
                           {Array.from({ length: 53 }, (_, idx) => 18 + idx).map((yr) => (
                             <option key={yr} value={yr}>{yr} years</option>
@@ -3812,14 +5753,27 @@ export default function App() {
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-xs font-medium text-slate-300">{t.selectGender}</label>
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-medium text-slate-300">{t.selectGender}</label>
+                      {isCallActive && (
+                        <span className="text-[10px] text-amber-400 font-bold flex items-center gap-1">
+                          <Lock className="w-3 h-3" />
+                          <span>Locked in Call</span>
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[10px] text-slate-500">Matched strictly using voluntary profile settings.</p>
                     <div className="grid grid-cols-3 gap-2">
                       {(['girls', 'boys', 'any'] as const).map((g) => (
                         <button
                           key={g}
-                          onClick={() => setPreferences({ ...preferences, targetGender: g })}
-                          className={`py-2 px-2 text-xs font-semibold rounded-xl border transition-all capitalize ${preferences.targetGender === g ? 'bg-purple-600 border-purple-500 text-white shadow-lg shadow-purple-600/30' : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'}`}
+                          disabled={isCallActive}
+                          onClick={() => handleUpdateTargetGender(g)}
+                          className={`py-2 px-2 text-xs font-semibold rounded-xl border transition-all capitalize ${
+                            preferences.targetGender === g
+                              ? 'bg-purple-600 border-purple-500 text-white shadow-lg shadow-purple-600/30'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                          } ${isCallActive ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
                         >
                           {g}
                         </button>
@@ -3998,12 +5952,14 @@ export default function App() {
 
               </div>
 
-              {/* Main Video Stage (Fullscreen-enabled container including all controls!) */}
-              <div className="lg:col-span-3 flex flex-col space-y-4">
+              {/* Main Video Stage (Identical compact layout on PC & phone!) */}
+              <div className="order-first flex flex-col space-y-3">
                 <div
                   ref={videoStageRef}
-                  className={`relative flex-1 bg-slate-900 border border-slate-800 overflow-hidden shadow-2xl flex flex-col justify-between ${
-                    isFullscreen ? 'w-screen h-screen rounded-none' : 'rounded-3xl min-h-[520px]'
+                  className={`bg-slate-900 overflow-hidden shadow-2xl flex flex-col justify-between ${
+                    isFullscreen
+                      ? 'fixed inset-0 z-[75] w-screen h-[100dvh] rounded-none border-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]'
+                      : 'relative flex-1 border border-slate-800 rounded-2xl min-h-[340px] h-[58dvh] max-h-[500px]'
                   }`}
                 >
                   {/* Video Background / Remote Stream / Mutual Consent / Reconnecting / Disconnected */}
@@ -4033,15 +5989,15 @@ export default function App() {
                         )}
                       </>
                     ) : chatState === 'confirming' && proposedMatch ? (
-                      <div className="w-full h-full flex items-center justify-center p-6 pb-24 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-950 to-slate-950">
-                        <div className="w-full max-w-md p-6 rounded-3xl bg-slate-900/95 border border-purple-500/50 shadow-2xl space-y-4 text-center">
-                          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-600/20 border border-purple-500/40 text-purple-200 text-[11px] font-bold">
+                      <div className="w-full h-full flex items-center justify-center p-3 sm:p-6 pb-16 sm:pb-24 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-950 to-slate-950">
+                        <div className="w-full max-w-sm sm:max-w-md p-4 sm:p-6 rounded-2xl sm:rounded-3xl bg-slate-900/95 border border-purple-500/50 shadow-2xl space-y-3 sm:space-y-4 text-center">
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-600/20 border border-purple-500/40 text-purple-200 text-[10px] sm:text-[11px] font-bold">
                             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Mutual Acceptance Required (18+ Verified Match)</span>
+                            <span>Mutual Acceptance Required (18+ Match)</span>
                           </div>
                           <div>
-                            <h3 className="text-xl font-extrabold text-white">{proposedMatch.partnerName}</h3>
-                            <p className="text-xs text-slate-300 mt-1 flex items-center justify-center gap-1.5 flex-wrap">
+                            <h3 className="text-lg sm:text-xl font-extrabold text-white">{proposedMatch.partnerName}</h3>
+                            <p className="text-[11px] sm:text-xs text-slate-300 mt-1 flex items-center justify-center gap-1.5 flex-wrap">
                               <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                                 <CountryFlag country={proposedMatch.partnerCountry} size="sm" />
                                 <span>{proposedMatch.partnerCountry}</span>
@@ -4050,25 +6006,25 @@ export default function App() {
                               <span>Self-selected profile: <span className="capitalize text-purple-300">{proposedMatch.partnerGender}</span></span>
                             </p>
                           </div>
-                          <p className="text-[11px] text-slate-400 bg-slate-950 p-3 rounded-xl border border-slate-800">
+                          <p className="text-[10px] sm:text-[11px] text-slate-400 bg-slate-950 p-2.5 sm:p-3 rounded-xl border border-slate-800">
                             Both peers must click Accept before live video &amp; audio connect. No call recording by default.
                           </p>
                           {proposedMatch.acceptedByMe ? (
-                            <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-2">
-                              <RefreshCw className="w-4 h-4 animate-spin" />
+                            <div className="p-2.5 sm:p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-200 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-2">
+                              <RefreshCw className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
                               <span>Waiting for {proposedMatch.partnerName} to accept...</span>
                             </div>
                           ) : (
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-2 gap-2 sm:gap-3">
                               <button
                                 onClick={() => handleRespondToMatchProposal(false)}
-                                className="py-3 px-4 rounded-xl bg-slate-800 text-slate-200 font-bold text-xs hover:bg-rose-600 hover:text-white transition-all"
+                                className="py-2.5 sm:py-3 px-3 sm:px-4 rounded-xl bg-slate-800 text-slate-200 font-bold text-xs hover:bg-rose-600 hover:text-white transition-all"
                               >
                                 Decline
                               </button>
                               <button
                                 onClick={() => handleRespondToMatchProposal(true)}
-                                className="py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-extrabold text-xs hover:opacity-95 shadow-lg transition-all"
+                                className="py-2.5 sm:py-3 px-3 sm:px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-extrabold text-xs hover:opacity-95 shadow-lg transition-all"
                               >
                                 Accept Call
                               </button>
@@ -4077,39 +6033,39 @@ export default function App() {
                         </div>
                       </div>
                     ) : chatState === 'disconnected' ? (
-                      <div className="text-center space-y-4 p-8 pb-24">
-                        <div className="w-16 h-16 mx-auto rounded-full bg-rose-600/20 border border-rose-500/40 flex items-center justify-center text-rose-400">
-                          <PhoneOff className="w-7 h-7" />
+                      <div className="text-center space-y-3 sm:space-y-4 p-4 sm:p-8 pb-16 sm:pb-24">
+                        <div className="w-12 h-12 sm:w-16 sm:h-16 mx-auto rounded-full bg-rose-600/20 border border-rose-500/40 flex items-center justify-center text-rose-400">
+                          <PhoneOff className="w-5 h-5 sm:w-7 sm:h-7" />
                         </div>
                         <div className="space-y-1">
-                          <h3 className="text-lg font-bold text-white">Call Disconnected</h3>
-                          <p className="text-xs text-slate-400 max-w-md mx-auto">
+                          <h3 className="text-base sm:text-lg font-bold text-white">Call Disconnected</h3>
+                          <p className="text-[11px] sm:text-xs text-slate-400 max-w-xs sm:max-w-md mx-auto">
                             The live WebRTC call session ended. Start another free global video call or adjust preferences.
                           </p>
                         </div>
-                        <div className="flex flex-wrap items-center justify-center gap-3">
+                        <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3">
                           <button
                             onClick={handleNextPerson}
-                            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold text-xs shadow-lg hover:brightness-110 flex items-center gap-2"
+                            className="px-4 py-2 sm:px-6 sm:py-3 rounded-xl sm:rounded-2xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-bold text-xs shadow-lg hover:brightness-110 flex items-center gap-1.5 sm:gap-2"
                           >
-                            <SkipForward className="w-4 h-4" />
+                            <SkipForward className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                             <span>{t.nextPerson}</span>
                           </button>
                           <button
                             onClick={() => setChatState('idle')}
-                            className="px-5 py-3 rounded-2xl bg-slate-800 text-slate-200 font-bold text-xs hover:bg-slate-700"
+                            className="px-4 py-2 sm:px-5 sm:py-3 rounded-xl sm:rounded-2xl bg-slate-800 text-slate-200 font-bold text-xs hover:bg-slate-700"
                           >
                             Back to Setup
                           </button>
                         </div>
                       </div>
                     ) : chatState === 'ai-talking' ? (
-                      <div className="w-full h-full flex flex-col items-center justify-center p-6 pb-28 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-950 to-slate-950">
-                        <div className="relative mb-4">
-                          <div className={`w-28 h-28 rounded-full bg-gradient-to-tr from-emerald-500 via-purple-600 to-blue-500 flex items-center justify-center shadow-2xl shadow-purple-500/40 ${aiLiveActive ? 'animate-pulse' : ''}`}>
-                            <Bot className="w-14 h-14 text-white" />
+                      <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-6 pb-16 sm:pb-28 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-950 to-slate-950">
+                        <div className="relative mb-2.5 sm:mb-4">
+                          <div className={`w-16 h-16 sm:w-28 sm:h-28 rounded-full bg-gradient-to-tr from-emerald-500 via-purple-600 to-blue-500 flex items-center justify-center shadow-2xl shadow-purple-500/40 ${aiLiveActive ? 'animate-pulse' : ''}`}>
+                            <Bot className="w-8 h-8 sm:w-14 sm:h-14 text-white" />
                           </div>
-                          <span className="absolute -bottom-1 right-0 px-2.5 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-extrabold uppercase">
+                          <span className="absolute -bottom-1 right-0 px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[9px] sm:text-[10px] font-extrabold uppercase">
                             {aiLiveConnecting ? 'Connecting' : aiLiveActive ? 'Live Voice' : 'AI Ready'}
                           </span>
                         </div>
@@ -4228,12 +6184,12 @@ export default function App() {
                         </div>
                       </div>
                     ) : chatState === 'searching' ? (
-                      <div className="text-center space-y-4 p-8">
-                        <div className="w-20 h-20 mx-auto rounded-full bg-purple-600/20 border-2 border-purple-500/50 flex items-center justify-center animate-spin">
-                          <Globe className="w-10 h-10 text-purple-400" />
+                      <div className="text-center space-y-3 sm:space-y-4 p-4 sm:p-8 pb-16 sm:pb-24">
+                        <div className="w-14 h-14 sm:w-20 sm:h-20 mx-auto rounded-full bg-purple-600/20 border-2 border-purple-500/50 flex items-center justify-center animate-spin">
+                          <Globe className="w-7 h-7 sm:w-10 sm:h-10 text-purple-400" />
                         </div>
-                        <h3 className="text-lg font-bold text-white">{t.searching}</h3>
-                        <p className="text-xs text-slate-400">Connecting only with verified 18+ adults using voluntary profile filters...</p>
+                        <h3 className="text-base sm:text-lg font-bold text-white">{t.searching}</h3>
+                        <p className="text-[11px] sm:text-xs text-slate-400 max-w-xs sm:max-w-md mx-auto">Connecting only with verified 18+ adults using voluntary profile filters...</p>
                         <div className="relative inline-flex mx-auto">
                           {enterPulseId > 0 && (
                             <span
@@ -4250,11 +6206,11 @@ export default function App() {
                               triggerEnterClickAnimation();
                               handleNextPerson();
                             }}
-                            className={`relative px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 hover:brightness-110 text-white font-bold text-xs shadow-lg flex items-center gap-2 transition-colors duration-200 cursor-pointer ${
+                            className={`relative px-4 py-2 sm:px-5 sm:py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 hover:brightness-110 text-white font-bold text-xs shadow-lg flex items-center gap-1.5 sm:gap-2 transition-colors duration-200 cursor-pointer ${
                               enterBtnPressed ? 'animate-enter-press' : ''
                             }`}
                           >
-                            <SkipForward className={`w-4 h-4 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
+                            <SkipForward className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
                             <span>{t.nextPerson}</span>
                             <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/15 font-mono text-[10px] leading-none">
                               Enter
@@ -4263,36 +6219,35 @@ export default function App() {
                         </div>
                       </div>
                     ) : (
-                      <div className="text-center space-y-5 p-8 pb-24">
-                        <div className="w-20 h-20 mx-auto rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-purple-400">
-                          <Video className="w-8 h-8" />
+                      <div className="text-center space-y-3 p-4 pb-16">
+                        <div className="flex justify-center">
+                          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-purple-600/30 via-indigo-600/25 to-cyan-500/25 border border-purple-400/40 flex items-center justify-center shadow-lg shadow-purple-900/30">
+                            <Video className="w-7 h-7 sm:w-8 sm:h-8 text-purple-200" />
+                          </div>
                         </div>
-                        <div className="space-y-2">
-                          <h3 className="text-xl font-bold text-white">Ready to Meet the World?</h3>
-                          <p className="text-xs text-slate-400 max-w-md mx-auto">
-                            Start a free 1-to-1 global video call with mutual acceptance &amp; verified 18+ safety, or start an AI Global Talk call.
+                        <div className="space-y-1">
+                          <h3 className="text-base font-bold text-white">Ready to Meet the World?</h3>
+                          <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
+                            Start a free 1-to-1 global video call with mutual acceptance &amp; verified 18+ safety.
                           </p>
                         </div>
-                        <div className="flex flex-wrap items-center justify-center gap-3">
+                        <div className="flex flex-wrap items-center justify-center gap-2 pr-10">
                           <button
                             type="button"
                             onClick={(e) => {
                               e.currentTarget.blur();
                               startMatching();
                             }}
-                            className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-extrabold text-sm shadow-lg hover:opacity-95 flex items-center gap-2 cursor-pointer active:scale-95 transition-all"
+                            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-blue-600 text-white font-extrabold text-xs shadow-lg hover:opacity-95 flex items-center gap-1.5 cursor-pointer active:scale-95 transition-all"
                           >
-                            <PhoneCall className="w-4 h-4" />
+                            <PhoneCall className="w-3.5 h-3.5" />
                             <span>{t.startChat}</span>
-                            <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/15 font-mono text-[10px] font-semibold leading-none">
-                              Enter
-                            </span>
                           </button>
                           <button
                             onClick={startAiGlobalCall}
-                            className="px-6 py-3 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-xs shadow-lg hover:opacity-95 flex items-center gap-2"
+                            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-bold text-[11px] shadow-lg hover:opacity-95 flex items-center gap-1.5"
                           >
-                            <Bot className="w-4 h-4" />
+                            <Bot className="w-3.5 h-3.5" />
                             <span>{t.startAiTalk}</span>
                           </button>
                         </div>
@@ -4301,23 +6256,19 @@ export default function App() {
                   </div>
 
                   {/* Top Partner Status & Dynamic Connection Stability + WebRTC Resolution HUD */}
-                  <div className="relative z-20 m-4 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
+                  <div className="relative z-20 m-2 flex flex-wrap items-start justify-between gap-1.5 pointer-events-none">
                     {(chatState === 'connected' || chatState === 'ai-talking') && partnerInfo ? (
-                      <div className="pointer-events-auto px-4 py-2 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-800 flex items-center gap-2.5 shadow-lg">
-                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></div>
-                        <span className="text-xs font-bold text-white">{partnerInfo.name}</span>
-                        <span className="text-[11px] text-slate-200 font-medium inline-flex items-center gap-1.5">
-                          <CountryFlag country={partnerInfo.country} size="sm" />
-                          <span>{partnerInfo.country}</span>
-                        </span>
-                        <span className="text-[10px] font-mono text-emerald-300 bg-slate-950 px-2 py-0.5 rounded">
+                      <div className="pointer-events-auto px-2.5 py-1.5 rounded-lg bg-slate-900/85 backdrop-blur-md border border-slate-800 flex items-center gap-1.5 shadow-lg max-w-[60%]">
+                        <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></div>
+                        <span className="text-[11px] font-bold text-white truncate">{partnerInfo.name}</span>
+                        <span className="text-[9px] font-mono text-emerald-300 bg-slate-950 px-1.5 py-0.5 rounded shrink-0">
                           {formatDuration(callDurationSec)}
                         </span>
                       </div>
                     ) : (
-                      <div className="pointer-events-auto px-3 py-1.5 rounded-xl bg-slate-900/80 backdrop-blur-md border border-slate-800 flex items-center gap-2 shadow-lg">
+                      <div className="pointer-events-auto px-2 py-1 rounded-lg bg-slate-900/80 backdrop-blur-md border border-slate-800 flex items-center gap-1.5 shadow-lg">
                         <CountryFlag country={preferences.targetCountry} size="sm" />
-                        <span className="text-[11px] font-semibold text-slate-200">
+                        <span className="text-[10px] font-semibold text-slate-200">
                           {preferences.targetCountry === 'all' ? 'Worldwide' : preferences.targetCountry}
                         </span>
                       </div>
@@ -4329,7 +6280,7 @@ export default function App() {
                         type="button"
                         onClick={() => setShowNetworkDetails((v) => !v)}
                         title={lang === 'bn' ? 'নেটওয়ার্ক ও রেজোলিউশন বিস্তারিত দেখুন' : 'Inspect live WebRTC & network stability'}
-                        className={`px-3 py-2 rounded-xl bg-slate-900/85 backdrop-blur-md border flex items-center gap-2.5 shadow-lg transition-all hover:bg-slate-900 ${
+                        className={`px-2 py-1 rounded-lg bg-slate-900/85 backdrop-blur-md border flex items-center gap-1.5 shadow-lg transition-all hover:bg-slate-900 ${
                           networkStats.status === 'offline' || networkStats.status === 'poor'
                             ? 'border-rose-500/60'
                             : networkStats.status === 'reconnecting' || networkStats.status === 'fair'
@@ -4397,7 +6348,7 @@ export default function App() {
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] font-mono text-slate-300 flex items-center gap-1.5">
+                          <div className="hidden sm:flex text-[10px] font-mono text-slate-300 items-center gap-1.5">
                             <span>
                               {networkStats.qualityTier === 'OFF'
                                 ? 'Cam OFF'
@@ -4413,7 +6364,7 @@ export default function App() {
 
                         {/* Resolution Tier Pill (honestly reflects measured track dimensions only) */}
                         <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold tracking-wide ${
+                          className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold tracking-wide ${
                             networkStats.qualityTier === '4K'
                               ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                               : networkStats.qualityTier === 'HD'
@@ -4431,7 +6382,7 @@ export default function App() {
 
                       {/* Expandable Real-Time WebRTC Telemetry & Adaptive Quality Popover */}
                       {showNetworkDetails && (
-                        <div className="absolute right-0 mt-2 w-72 p-4 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl space-y-3 text-xs z-30">
+                        <div className="absolute right-0 mt-2 w-64 max-w-[calc(100vw-2rem)] p-3 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl space-y-2.5 text-xs z-30">
                           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                             <span className="font-bold text-white flex items-center gap-1.5">
                               <Activity className="w-3.5 h-3.5 text-emerald-400" />
@@ -4512,13 +6463,13 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Floating Side Skip Call Button (Always accessible in Free Video Connect; works with click or PC Enter) */}
-                  <div className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-30">
+                  {/* Floating Side Skip Call Button (Identical on PC & phone) */}
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 z-30">
                     {enterPulseId > 0 && (
                       <span
                         key={`side-ripple-${enterPulseId}`}
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-2xl border-2 border-pink-300/85 shadow-[0_0_24px_rgba(236,72,153,0.55)] animate-enter-ripple"
+                        className="pointer-events-none absolute inset-0 rounded-xl border-2 border-pink-300/85 shadow-[0_0_24px_rgba(236,72,153,0.55)] animate-enter-ripple"
                       />
                     )}
                     <button
@@ -4528,6 +6479,7 @@ export default function App() {
                         e.currentTarget.blur();
                         triggerEnterClickAnimation();
                         if (chatState === 'idle') {
+                          recordFreeVideoSkipOrNextClick();
                           startMatching();
                         } else {
                           handleNextPerson();
@@ -4535,22 +6487,30 @@ export default function App() {
                       }}
                       title={lang === 'bn' ? 'পাশের বাটন বা Enter চেপে কল স্কিপ করুন' : 'Skip call (Click or press Enter)'}
                       aria-label={lang === 'bn' ? 'কল স্কিপ করুন' : 'Skip call'}
-                      className={`relative flex flex-col items-center justify-center gap-1 px-3 py-3.5 sm:px-3.5 sm:py-4 rounded-2xl bg-gradient-to-b from-purple-600/90 to-pink-600/90 hover:from-purple-500 hover:to-pink-500 text-white border border-white/25 shadow-2xl shadow-purple-900/50 backdrop-blur-md transition-colors duration-200 hover:scale-105 cursor-pointer ${
+                      className={`relative flex flex-col items-center justify-center gap-0.5 px-2 py-2 rounded-xl bg-gradient-to-b from-purple-600/90 to-pink-600/90 hover:from-purple-500 hover:to-pink-500 text-white border border-white/25 shadow-2xl shadow-purple-900/50 backdrop-blur-md transition-colors duration-200 hover:scale-105 cursor-pointer ${
                         enterBtnPressed ? 'animate-enter-press ring-2 ring-pink-300/70' : ''
                       }`}
                     >
-                      <SkipForward className={`w-5 h-5 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
-                      <span className="text-[10px] font-extrabold uppercase tracking-wider leading-none">
+                      <SkipForward className={`w-4 h-4 ${enterBtnPressed ? 'animate-enter-icon' : ''}`} />
+                      <span className="text-[8px] font-extrabold uppercase tracking-wider leading-none">
                         {lang === 'bn' ? 'স্কিপ' : 'Skip'}
-                      </span>
-                      <span className="hidden sm:inline text-[9px] font-mono text-purple-100/80 leading-none">
-                        Enter
                       </span>
                     </button>
                   </div>
 
-                  {/* Local PiP Camera Preview (Shows Camera Off overlay cleanly when off) */}
-                  <div className="absolute bottom-24 right-6 z-20 w-44 h-32 rounded-2xl bg-slate-950 border-2 border-slate-800 overflow-hidden shadow-2xl">
+                  {/* Local Draggable PiP Camera Preview (Free Movement & Snap on Mobile & Desktop) */}
+                  <div
+                    ref={camPipBoxRef}
+                    onPointerDown={handleCamPipPointerDown}
+                    onPointerMove={handleCamPipPointerMove}
+                    onPointerUp={handleCamPipPointerUp}
+                    onPointerCancel={handleCamPipPointerUp}
+                    style={camPipPos ? { left: `${camPipPos.x}px`, top: `${camPipPos.y}px` } : undefined}
+                    className={`absolute z-20 w-28 h-20 sm:w-32 sm:h-24 rounded-2xl bg-slate-950 border-2 border-purple-500/50 shadow-2xl overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing transition-shadow ${
+                      !camPipPos ? 'bottom-14 right-2' : ''
+                    } ${isDraggingCamPip ? 'ring-2 ring-purple-400 shadow-purple-900/60 scale-[1.02]' : 'hover:border-purple-400'}`}
+                    title={lang === 'bn' ? 'ড্র্যাগ করে সরান অথবা কোণে স্ন্যাপ করতে ট্যাপ করুন' : 'Drag anywhere or tap corner icon to snap'}
+                  >
                     {isCameraOn ? (
                       <video
                         ref={localVideoRef}
@@ -4558,29 +6518,78 @@ export default function App() {
                         playsInline
                         muted
                         style={getVideoEffectsStyle()}
-                        className={`w-full h-full object-cover transition-all ${facingMode === 'user' ? 'transform -scale-x-100' : ''}`}
+                        className={`w-full h-full object-cover pointer-events-none transition-all ${facingMode === 'user' ? 'transform -scale-x-100' : ''}`}
                       />
                     ) : (
-                      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-400 gap-1.5">
-                        <VideoOff className="w-6 h-6 text-rose-400" />
-                        <span className="text-[10px] font-semibold text-rose-300">Camera Off</span>
+                      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-400 gap-0.5 pointer-events-none">
+                        <VideoOff className="w-4 h-4 text-rose-400" />
+                        <span className="text-[8px] font-semibold text-rose-300">Cam Off</span>
                       </div>
                     )}
-                    <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/60 text-[10px] text-slate-300 flex items-center justify-between w-[calc(100%-16px)]">
-                      <span>You</span>
-                      <span className="text-purple-400 font-bold">{isCameraOn ? networkStats.qualityTier : 'OFF'}</span>
+
+                    {/* Top draggable grip & quick corner snap action */}
+                    <div className="absolute top-1 inset-x-1.5 flex items-center justify-between pointer-events-auto">
+                      <div className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur-xs text-[8px] text-purple-200 flex items-center gap-1 font-semibold">
+                        <GripHorizontal className="w-2.5 h-2.5 text-purple-300" />
+                        <span>Move</span>
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cycleCamPipCorner();
+                          }}
+                          title={lang === 'bn' ? 'কোণে স্ন্যাপ করুন' : 'Snap to next corner'}
+                          className="p-1 rounded bg-black/60 hover:bg-purple-600/80 text-white transition-colors cursor-pointer"
+                        >
+                          <CornerUpRight className="w-2.5 h-2.5" />
+                        </button>
+                        {camPipPos && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              resetCamPipPosition();
+                            }}
+                            title={lang === 'bn' ? 'রিসেট করুন' : 'Reset position'}
+                            className="p-1 rounded bg-black/60 hover:bg-rose-600/80 text-white transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Bottom Status Tag */}
+                    <div className="absolute bottom-1 inset-x-1.5 px-1 py-0.5 rounded bg-black/65 backdrop-blur-xs text-[8px] text-slate-300 flex items-center justify-between pointer-events-none">
+                      <span className="font-medium">You</span>
+                      <span className="text-purple-300 font-bold">{isCameraOn ? networkStats.qualityTier : 'OFF'}</span>
                     </div>
                   </div>
 
-                  {/* Inline Call Settings Drawer (Works in Normal & Fullscreen!) */}
+                  {/* Click-outside backdrop for inline Call Settings, Filter & Music drawers */}
+                  {(showCallSettings || showFilterMenu || showCallMusicDrawer) && (
+                    <div
+                      onClick={() => {
+                        setShowCallSettings(false);
+                        setShowFilterMenu(false);
+                        setShowCallMusicDrawer(false);
+                      }}
+                      className="absolute inset-0 z-20"
+                      aria-hidden="true"
+                    />
+                  )}
+
+                  {/* Inline Call Settings Drawer (Identical on PC & phone) */}
                   {showCallSettings && (
-                    <div className="absolute bottom-24 left-6 z-30 w-80 p-5 rounded-3xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 shadow-2xl space-y-4">
+                    <div className="absolute bottom-16 left-2 z-30 w-[min(20rem,calc(100%-1rem))] max-h-[60dvh] overflow-y-auto p-3.5 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 shadow-2xl space-y-3.5">
                       <div className="flex items-center justify-between pb-2 border-b border-slate-800">
                         <span className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
                           <SettingsIcon className="w-4 h-4 text-purple-400" />
                           <span>Call Settings (Audio & Video)</span>
                         </span>
-                        <button onClick={() => setShowCallSettings(false)} className="text-slate-400 hover:text-white">
+                        <button onClick={() => setShowCallSettings(false)} className="text-slate-400 hover:text-white cursor-pointer">
                           <X className="w-4 h-4" />
                         </button>
                       </div>
@@ -4647,7 +6656,7 @@ export default function App() {
                           <span className="text-slate-300">Camera Status</span>
                           <button
                             onClick={toggleCamera}
-                            className={`px-3 py-1 rounded-lg font-bold ${isCameraOn ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}
+                            className={`px-3 py-1 rounded-lg font-bold cursor-pointer transition-colors ${isCameraOn ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}
                           >
                             {isCameraOn ? 'ON' : 'OFF'}
                           </button>
@@ -4657,10 +6666,158 @@ export default function App() {
                           <span className="text-slate-300">Microphone Status</span>
                           <button
                             onClick={toggleMic}
-                            className={`px-3 py-1 rounded-lg font-bold ${isMicOn ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}
+                            className={`px-3 py-1 rounded-lg font-bold cursor-pointer transition-colors ${isMicOn ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}
                           >
                             {isMicOn ? 'ON' : 'OFF'}
                           </button>
+                        </div>
+
+                        {/* Draggable Camera PiP Controls */}
+                        <div className="pt-2 border-t border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
+                              <Move className="w-3.5 h-3.5 text-purple-400" />
+                              <span>Draggable Camera PiP</span>
+                            </span>
+                            <span className="text-[10px] text-purple-300 font-semibold">
+                              {camPipPos ? 'Custom Position' : 'Default Corner'}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-slate-400 leading-relaxed">
+                            {lang === 'bn'
+                              ? 'আপনার সেলফ ক্যামেরা উইন্ডো টাচ বা মাউস দিয়ে স্ক্রিনে যেকোনো জায়গায় ড্র্যাগ করতে পারেন।'
+                              : 'Local self-camera preview is freely draggable across all 4 edges with touch or mouse.'}
+                          </p>
+                          <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={cycleCamPipCorner}
+                              className="px-2.5 py-1.5 rounded-xl bg-purple-600/30 hover:bg-purple-600/50 border border-purple-500/40 text-purple-200 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <CornerUpRight className="w-3 h-3 text-purple-300" />
+                              <span>Cycle Corner</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={resetCamPipPosition}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <RotateCcw className="w-3 h-3 text-slate-400" />
+                              <span>Reset PiP</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Honest Screen Recording & Sharing Disclosure & Controls */}
+                        <div className="pt-2 border-t border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Screen Recording & Sharing</span>
+                            </span>
+                            <span className="text-[9px] px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-semibold">
+                              No Secret Recording
+                            </span>
+                          </div>
+                          <div className="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-[10px] text-slate-300 leading-relaxed space-y-1">
+                            <p className="font-semibold text-slate-200">
+                              🔒 Mutual Consent &amp; Privacy Guarantee
+                            </p>
+                            <p className="text-slate-400">
+                              Live calls are peer-to-peer encrypted WebRTC connections. OrioLiveCall does NOT record or store live video or audio on servers. Any screen capture is strictly client-side via your browser/OS with mutual consent.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={toggleScreenShareInCall}
+                            className={`w-full py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                              isScreenSharingInCall
+                                ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/40'
+                                : 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white hover:from-purple-500 hover:to-indigo-500 shadow-md'
+                            }`}
+                          >
+                            <MonitorUp className="w-3.5 h-3.5" />
+                            <span>{isScreenSharingInCall ? 'Stop Screen Share' : 'Share Screen in Live Call'}</span>
+                          </button>
+                        </div>
+
+                        {/* Strict Gender Tracking & Matching with Active Call Lock */}
+                        <div className="pt-2 border-t border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
+                              <Users className="w-3.5 h-3.5 text-purple-400" />
+                              <span>Strict Gender Tracking</span>
+                            </span>
+                            {isCallActive ? (
+                              <span className="text-[9px] px-2 py-0.5 rounded-full bg-amber-950/60 border border-amber-500/40 text-amber-300 font-bold flex items-center gap-1">
+                                <Lock className="w-2.5 h-2.5" />
+                                <span>Locked</span>
+                              </span>
+                            ) : (
+                              <span className="text-[9px] px-2 py-0.5 rounded-full bg-purple-950/60 border border-purple-500/40 text-purple-300 font-bold">
+                                Synced
+                              </span>
+                            )}
+                          </div>
+
+                          {isCallActive && (
+                            <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-500/40 text-[10px] text-amber-200 flex items-center gap-1.5 font-medium">
+                              <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>
+                                {lang === 'bn'
+                                  ? '🔒 কল চলছে: জেন্ডার লক করা আছে। পরিবর্তন করতে কল শেষ করুন।'
+                                  : '🔒 Active call in progress. End current call to change gender settings.'}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-400">Your Gender:</span>
+                              <span className="font-bold text-white uppercase">{toCanonicalUserGender(user.gender)}</span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(['boys', 'girls', 'other'] as const).map((g) => (
+                                <button
+                                  key={g}
+                                  type="button"
+                                  disabled={isCallActive}
+                                  onClick={() => handleUpdateCanonicalGender(g)}
+                                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold border transition-colors capitalize ${
+                                    user.gender === g
+                                      ? 'bg-purple-600 border-purple-500 text-white'
+                                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                                  } ${isCallActive ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                                >
+                                  {g === 'boys' ? 'Male' : g === 'girls' ? 'Female' : 'Other'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-400">Target Match:</span>
+                              <span className="font-bold text-white uppercase">{toCanonicalTargetGender(preferences.targetGender)}</span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(['girls', 'boys', 'any'] as const).map((tg) => (
+                                <button
+                                  key={tg}
+                                  type="button"
+                                  disabled={isCallActive}
+                                  onClick={() => handleUpdateTargetGender(tg)}
+                                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold border transition-colors capitalize ${
+                                    preferences.targetGender === tg
+                                      ? 'bg-purple-600 border-purple-500 text-white'
+                                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                                  } ${isCallActive ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                                >
+                                  {tg === 'girls' ? 'Female' : tg === 'boys' ? 'Male' : 'Any'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -4668,7 +6825,7 @@ export default function App() {
 
                   {/* Advanced Video Controls & Filters Menu */}
                   {showFilterMenu && (
-                    <div className="absolute bottom-24 right-6 z-30 w-72 p-5 rounded-3xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 shadow-2xl space-y-4">
+                    <div className="absolute bottom-16 right-2 z-30 w-[min(17.5rem,calc(100%-1rem))] max-h-[55dvh] overflow-y-auto p-3 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 shadow-2xl space-y-3">
                       <div className="flex items-center justify-between pb-2 border-b border-slate-800">
                         <span className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
                           <Wand2 className="w-4 h-4 text-purple-400" />
@@ -4744,138 +6901,189 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Unified Bottom Floating Call Controls Bar (Works in Normal & Fullscreen!) */}
-                  <div className="relative z-20 mt-auto p-3.5 m-4 rounded-2xl bg-slate-900/90 backdrop-blur-xl border border-slate-800 flex flex-wrap items-center justify-center gap-2.5 shadow-2xl">
+                  {/* Unified Bottom Floating Call Controls Bar — ALWAYS VISIBLE (Music Center is globally mounted at root) */}
+                  <div className="sticky bottom-0 z-30 mt-auto flex flex-col opacity-100 visible pointer-events-auto">
+                  <div className="relative z-30 p-2 m-2 mt-0 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/90 flex flex-wrap items-center justify-center gap-1.5 shadow-2xl opacity-100 visible">
                     <button
+                      type="button"
                       onClick={toggleCamera}
-                      className={`p-3 rounded-xl border transition-all flex items-center gap-1.5 text-xs font-semibold ${isCameraOn ? 'bg-slate-800 border-slate-700 text-white' : 'bg-rose-600/20 border-rose-500 text-rose-400'}`}
+                      className={`p-2 rounded-xl border transition-all flex items-center gap-1 text-[11px] font-semibold opacity-100 visible cursor-pointer ${isCameraOn ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' : 'bg-rose-600/25 border-rose-500 text-rose-300'}`}
                       title={isCameraOn ? 'Turn Camera OFF' : 'Turn Camera ON'}
                     >
                       {isCameraOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                      <span className="hidden sm:inline">{isCameraOn ? 'Cam ON' : 'Cam OFF'}</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={toggleMic}
-                      className={`p-3 rounded-xl border transition-all flex items-center gap-1.5 text-xs font-semibold ${isMicOn ? 'bg-slate-800 border-slate-700 text-white' : 'bg-rose-600/20 border-rose-500 text-rose-400'}`}
+                      className={`p-2 rounded-xl border transition-all flex items-center gap-1 text-[11px] font-semibold opacity-100 visible cursor-pointer ${isMicOn ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' : 'bg-rose-600/25 border-rose-500 text-rose-300'}`}
                       title={isMicOn ? 'Mute Mic' : 'Unmute Mic'}
                     >
                       {isMicOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                      <span className="hidden sm:inline">{isMicOn ? 'Mic ON' : 'Muted'}</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={toggleSpeaker}
-                      className={`p-3 rounded-xl border transition-all ${isSpeakerOn ? 'bg-slate-800 border-slate-700 text-white' : 'bg-rose-600/20 border-rose-500 text-rose-400'}`}
+                      className={`p-2 rounded-xl border transition-all opacity-100 visible cursor-pointer ${isSpeakerOn ? 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700' : 'bg-rose-600/25 border-rose-500 text-rose-300'}`}
                       title={isSpeakerOn ? 'Speaker ON' : 'Speaker OFF'}
                     >
                       {isSpeakerOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
                     </button>
 
                     <button
+                      type="button"
                       onClick={switchCamera}
-                      className="p-3 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 transition-colors"
+                      className="p-2 rounded-xl bg-slate-800 border border-slate-600 text-white hover:bg-slate-700 transition-colors opacity-100 visible cursor-pointer"
                       title="Switch Front/Back Camera"
                     >
                       <RefreshIcon className="w-4 h-4" />
                     </button>
 
                     <button
-                      onClick={() => { refreshDevices(); setShowCallSettings(!showCallSettings); setShowFilterMenu(false); }}
-                      className={`px-3 py-3 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1.5 ${showCallSettings ? 'bg-purple-600 border-purple-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'}`}
+                      type="button"
+                      onClick={() => {
+                        refreshDevices();
+                        setShowCallSettings(!showCallSettings);
+                        setShowFilterMenu(false);
+                        setShowCallMusicDrawer(false);
+                      }}
+                      className={`p-2 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1 opacity-100 visible cursor-pointer ${showCallSettings ? 'bg-purple-600 border-purple-400 text-white' : 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700'}`}
                       title="Call Settings"
                     >
                       <SettingsIcon className="w-4 h-4" />
-                      <span className="hidden sm:inline">Settings</span>
                     </button>
 
                     <button
-                      onClick={() => { setShowFilterMenu(!showFilterMenu); setShowCallSettings(false); }}
-                      className={`px-3 py-3 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1.5 ${showFilterMenu || activeFilter !== 'none' || bgBlur ? 'bg-purple-600 border-purple-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'}`}
+                      type="button"
+                      onClick={() => {
+                        setShowCallMusicDrawer((prev) => !prev);
+                        setShowCallSettings(false);
+                        setShowFilterMenu(false);
+                      }}
+                      className={`relative p-2 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1 opacity-100 visible cursor-pointer ${
+                        showCallMusicDrawer || callMusicPlaying
+                          ? 'bg-gradient-to-r from-purple-600 to-pink-600 border-pink-400/80 text-white'
+                          : callMusicHasTrack
+                          ? 'bg-purple-900/70 border-purple-500/70 text-purple-100 hover:bg-purple-800/80'
+                          : 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700'
+                      }`}
+                      title="In-Call Music Search & Player (No Ads)"
+                      aria-label="Music"
+                    >
+                      <Music className="w-4 h-4" />
+                      <span className="hidden sm:inline text-[11px]">Music</span>
+                      {callMusicPlaying && (
+                        <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFilterMenu(!showFilterMenu);
+                        setShowCallSettings(false);
+                        setShowCallMusicDrawer(false);
+                      }}
+                      className={`p-2 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1 opacity-100 visible cursor-pointer ${showFilterMenu || activeFilter !== 'none' || bgBlur ? 'bg-purple-600 border-purple-400 text-white' : 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700'}`}
                       title="HD Video, Beauty & AR Filters"
                     >
                       <Wand2 className="w-4 h-4 text-purple-300" />
-                      <span className="hidden sm:inline">HD & Filters</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={toggleScreenShareInCall}
-                      className={`px-3 py-3 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1.5 ${isScreenSharingInCall ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'}`}
+                      className={`p-2 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1 opacity-100 visible cursor-pointer ${isScreenSharingInCall ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700'}`}
                       title="Share Screen live to callers"
                     >
                       <MonitorUp className="w-4 h-4" />
-                      <span className="hidden sm:inline">{isScreenSharingInCall ? 'Sharing' : 'Share Screen'}</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={toggleFullscreen}
-                      className={`px-3 py-3 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1.5 ${isFullscreen ? 'bg-indigo-600 border-indigo-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'}`}
+                      className={`p-2 rounded-xl border font-semibold text-xs transition-all flex items-center gap-1 opacity-100 visible cursor-pointer ${isFullscreen ? 'bg-indigo-600 border-indigo-400 text-white' : 'bg-slate-800 border-slate-600 text-white hover:bg-slate-700'}`}
                       title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen Call'}
                     >
                       {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
-                      <span className="hidden sm:inline">{isFullscreen ? 'Exit Full' : 'Fullscreen'}</span>
                     </button>
 
-                    {(chatState === 'connected' || chatState === 'reconnecting' || chatState === 'ai-talking') && (
+                    {(chatState === 'connected' || chatState === 'reconnecting' || chatState === 'ai-talking') && chatState !== 'ai-talking' && partnerInfo && (
                       <>
-                        {chatState !== 'ai-talking' && partnerInfo && (
-                          <>
-                            <button
-                              onClick={() => handleOpenReport('user', partnerInfo.name)}
-                              className="p-3 rounded-xl bg-slate-800 border border-slate-700 text-amber-300 hover:bg-amber-600/20 hover:border-amber-500/50 transition-all"
-                              title="Report Partner"
-                            >
-                              <Flag className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={async () => {
-                                const myId = user.email || user.userId || 'guest-user';
-                                if (socket && partnerInfo.socketId) {
-                                  socket.emit('block-user', {
-                                    targetSocketId: partnerInfo.socketId,
-                                    targetUserId: partnerInfo.userId || partnerInfo.name,
-                                    reason: 'Blocked during live video call',
-                                  });
-                                } else {
-                                  await fetch('/api/privacy/block', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({
-                                      userId: myId,
-                                      blockedUserId: partnerInfo.userId || partnerInfo.name,
-                                      blockedName: partnerInfo.name,
-                                      reason: 'Blocked during live video call',
-                                    }),
-                                  }).catch(() => {});
-                                }
-                                showToast(`${partnerInfo.name} blocked and call ended.`, 'success');
-                                handleEndCall();
-                              }}
-                              className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-300 hover:bg-rose-600 hover:text-white transition-all"
-                              title="Block & End Call"
-                            >
-                              <Ban className="w-4 h-4" />
-                            </button>
-                          </>
-                        )}
-
                         <button
-                          onClick={handleNextPerson}
-                          className="px-4 py-3 rounded-xl bg-purple-600 text-white font-bold text-xs hover:bg-purple-500 transition-all flex items-center gap-1.5"
+                          type="button"
+                          onClick={() => handleOpenReport('user', partnerInfo.name)}
+                          className="p-2 rounded-xl bg-slate-800 border border-slate-600 text-amber-300 hover:bg-amber-600/20 hover:border-amber-500/60 transition-all opacity-100 visible cursor-pointer"
+                          title="Report Partner"
                         >
-                          <SkipForward className="w-4 h-4" />
-                          <span>{t.nextPerson}</span>
+                          <Flag className="w-4 h-4" />
                         </button>
-
                         <button
-                          onClick={handleEndCall}
-                          className="px-4 py-3 rounded-xl bg-rose-600 text-white font-bold text-xs hover:bg-rose-500 transition-all flex items-center gap-1.5"
+                          type="button"
+                          onClick={async () => {
+                            const myId = user.email || user.userId || 'guest-user';
+                            if (socket && partnerInfo.socketId) {
+                              socket.emit('block-user', {
+                                targetSocketId: partnerInfo.socketId,
+                                targetUserId: partnerInfo.userId || partnerInfo.name,
+                                reason: 'Blocked during live video call',
+                              });
+                            } else {
+                              await fetch('/api/privacy/block', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  userId: myId,
+                                  blockedUserId: partnerInfo.userId || partnerInfo.name,
+                                  blockedName: partnerInfo.name,
+                                  reason: 'Blocked during live video call',
+                                }),
+                              }).catch(() => {});
+                            }
+                            showToast(`${partnerInfo.name} blocked and call ended.`, 'success');
+                            handleEndCall();
+                          }}
+                          className="p-2 rounded-xl bg-rose-950/70 border border-rose-500/60 text-rose-200 hover:bg-rose-600 hover:text-white transition-all opacity-100 visible cursor-pointer"
+                          title="Block & End Call"
                         >
-                          <PhoneOff className="w-4 h-4" />
-                          <span>{t.endCall}</span>
+                          <Ban className="w-4 h-4" />
                         </button>
                       </>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (chatState === 'idle' || chatState === 'disconnected') {
+                          startMatching();
+                        } else {
+                          handleNextPerson();
+                        }
+                      }}
+                      className="p-2 rounded-xl bg-purple-600 border border-purple-400/70 text-white font-bold text-[11px] hover:bg-purple-500 transition-all flex items-center gap-1 opacity-100 visible cursor-pointer shadow-md"
+                      title={chatState === 'idle' || chatState === 'disconnected' ? t.startChat : t.nextPerson}
+                    >
+                      <SkipForward className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (chatState === 'searching') {
+                          cancelMatching();
+                        } else if (chatState === 'connected' || chatState === 'reconnecting' || chatState === 'confirming' || chatState === 'ai-talking') {
+                          handleEndCall();
+                        } else {
+                          requestExitCallPage();
+                        }
+                      }}
+                      className="p-2 rounded-xl bg-rose-600 border border-rose-400/70 text-white font-bold text-[11px] hover:bg-rose-500 transition-all flex items-center gap-1 opacity-100 visible cursor-pointer shadow-md"
+                      title={chatState === 'searching' ? t.cancelSearch : t.endCall}
+                    >
+                      <PhoneOff className="w-4 h-4" />
+                    </button>
+                  </div>
                   </div>
 
                   {postCallFeedbackSession && isFullscreen && (
@@ -4889,6 +7097,11 @@ export default function App() {
                       onReportIssue={() => {
                         const reportedTarget = postCallFeedbackSession.partnerName || 'call-partner';
                         setPostCallFeedbackSession(null);
+                        wantsVideoFullscreenRef.current = false;
+                        try {
+                          localStorage.removeItem(CALL_VIDEO_FS_KEY);
+                        } catch {}
+                        setIsFullscreen(false);
                         if (document.fullscreenElement) {
                           document.exitFullscreen().catch(() => {});
                         }
@@ -4899,6 +7112,40 @@ export default function App() {
                 </div>
               </div>
 
+            </div>
+          )}
+
+          {showExitCallConfirm && (
+            <div className="fixed inset-0 z-[120] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+              <div className="w-full max-w-sm rounded-3xl bg-slate-900 border border-slate-700/80 shadow-2xl p-6 space-y-4 text-center">
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-center justify-center text-rose-400">
+                  <ArrowLeft className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-extrabold text-white">
+                    Exit Video Call Page?
+                  </h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    আপনি কি সত্যিই ফ্রি ভিডিও কল পেজ থেকে বের হতে চান? বের না করলে পেজটি ফুলস্ক্রিনেই খোলা থাকবে।
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowExitCallConfirm(false)}
+                    className="py-2.5 px-4 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Stay / থাকুন
+                  </button>
+                  <button
+                    type="button"
+                    onClick={confirmExitCallPage}
+                    className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-rose-600 border border-slate-700 hover:border-rose-500 text-slate-200 hover:text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Exit / বের হন
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -4924,14 +7171,7 @@ export default function App() {
               fetchMyFriends();
             }}
             onStartDirectCall={(peerId, peerName, callType, peerProfileId, peerAvatar) => {
-              setActiveInstagramCall({
-                partnerId: peerId,
-                partnerName: peerName || peerId,
-                partnerProfileId: peerProfileId || (peerId.startsWith('ORI-') ? peerId : 'ORI-100204'),
-                partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-                callType: callType || 'video',
-                isIncoming: false,
-              });
+              startDirectCall(peerId, peerName, callType || 'video', peerProfileId, peerAvatar);
             }}
             onOpenReport={(targetType, targetId) => handleOpenReport(targetType, targetId)}
             onRefreshPrivacyAndMessages={() => {
@@ -5078,18 +7318,16 @@ export default function App() {
             onlineUserIds={onlineUserIds}
             privacy={msgPrivacy}
             onRefreshMessages={() => { fetchMessages(); fetchMyFriends(); }}
+            onRemoveMessages={(ids) => {
+              const idSet = new Set(ids);
+              setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+              setMessageRequests((prev) => prev.filter((m) => !idSet.has(m.id)));
+            }}
             onUpdatePrivacy={handleUpdateMsgPrivacy}
             onUpdateExtendedPrivacy={handleUpdateExtendedPrivacy}
             onOpenReport={(targetType, targetId) => handleOpenReport(targetType, targetId)}
             onStartDirectCall={(peerId, peerName, callType, peerProfileId, peerAvatar) => {
-              setActiveInstagramCall({
-                partnerId: peerId,
-                partnerName: peerName || peerId,
-                partnerProfileId: peerProfileId || (peerId.startsWith('ORI-') ? peerId : 'ORI-100204'),
-                partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-                callType: callType || 'video',
-                isIncoming: false,
-              });
+              startDirectCall(peerId, peerName, callType || 'video', peerProfileId, peerAvatar);
             }}
             showToast={showToast}
           />
@@ -5122,7 +7360,7 @@ export default function App() {
               </form>
             </div>
 
-            <div className="relative w-full max-w-sm h-[580px] bg-slate-900 rounded-3xl overflow-hidden border border-slate-800 shadow-2xl flex flex-col justify-between">
+            <div className="relative w-full max-w-sm h-[min(66dvh,480px)] bg-slate-900 rounded-2xl overflow-hidden border border-slate-800 shadow-2xl flex flex-col justify-between">
               {shorts.length > 0 ? (
                 <>
                   <video src={shorts[currentShortIdx]?.videoUrl} autoPlay loop playsInline className="absolute inset-0 w-full h-full object-cover" />
@@ -5220,18 +7458,7 @@ export default function App() {
           </div>
         )}
 
-        {/* --- 6. FREE & PREMIUM GLOBAL LIVESTREAMS TAB --- */}
-        {activeTab === 'live' && (
-          <LiveStreamsHub
-            currentUserId={user.email || user.userId || 'guest-user'}
-            currentUserName={user.name}
-            socket={socket}
-            follows={follows}
-            onToggleFollow={handleToggleFollow}
-            onOpenReport={(targetType, targetId) => handleOpenReport(targetType, targetId)}
-            showToast={showToast}
-          />
-        )}
+        {/* Free Join Live / LiveStreamsHub tab permanently removed */}
 
         {/* --- 7. DISCOVER CREATORS TAB (WITH PROFILE ID SEARCH) --- */}
         {activeTab === 'creators' && (
@@ -5419,6 +7646,37 @@ export default function App() {
                 <span>Google Firebase Sync</span>
                 <span className="font-mono text-purple-300">{firebaseUser ? firebaseUser.email : 'Not Linked'}</span>
               </div>
+              <div className="flex flex-wrap justify-between items-center gap-3 py-2 border-b border-slate-800">
+                <div>
+                  <div className="font-semibold text-white">Who can send me messages / মেসেজ সেটিংস</div>
+                  <div className="text-[11px] text-slate-400">Allow everyone, friends only, message requests, or block all incoming messages.</div>
+                </div>
+                <select
+                  value={msgPrivacy.messagingPrivacy}
+                  onChange={(e) => handleUpdateMsgPrivacy(e.target.value as UserPrivacySettings['messagingPrivacy'])}
+                  className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                >
+                  <option value="everyone">Everyone can send messages</option>
+                  <option value="followers">Connections &amp; Message Requests</option>
+                  <option value="friends">Global Friends Only</option>
+                  <option value="nobody">Don't allow any messages (Nobody)</option>
+                </select>
+              </div>
+              <div className="flex justify-between items-center py-2 border-b border-slate-800">
+                <div>
+                  <div className="font-semibold text-white">Message Requests</div>
+                  <div className="text-[11px] text-slate-400">Route unknown senders to your Message Requests inbox.</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleUpdateExtendedPrivacy({ allowUnsolicitedRequests: msgPrivacy.allowUnsolicitedRequests === false })}
+                  className={`px-3 py-1.5 rounded-lg font-bold ${
+                    msgPrivacy.allowUnsolicitedRequests !== false ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-200'
+                  }`}
+                >
+                  {msgPrivacy.allowUnsolicitedRequests !== false ? 'Allowed' : 'Disabled'}
+                </button>
+              </div>
               <div className="flex justify-between items-center py-2 border-b border-slate-800">
                 <span>Browser Push Notifications</span>
                 <button
@@ -5493,10 +7751,24 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            <BrandLogoSettings showToast={showToast} />
+
+            <CallRingtoneSettings
+              soundMuted={soundMuted}
+              onUnmuteSound={() => {
+                if (soundMuted) toggleSoundMuted();
+              }}
+              showToast={showToast}
+              onSendTrackToVideoCall={(track) => {
+                window.dispatchEvent(new CustomEvent('orio-send-to-video-call', { detail: { track } }));
+                setShowCallMusicDrawer(true);
+              }}
+            />
           </div>
         )}
 
-        {/* --- 19. DEDICATED SECURITY & PRIVACY POLICY CENTER & WIDGET TAB --- */}
+        {/* --- 19. DEDICATED PRIVACY POLICY PAGE (/privacy or #privacy) --- */}
         {activeTab === 'privacy-policy' && (
           <SecurityAndPrivacyView
             lang={lang}
@@ -5511,6 +7783,19 @@ export default function App() {
               setCookieConsentOpen(true);
               setCookie18Checked(false);
               showToast('Cookie preferences reset. Please review the 18+ checkmark banner.', 'info');
+            }}
+            onClearLocalData={() => {
+              setThemeMode('dark');
+              setCookieConsentStatus(null);
+              setCookie18Checked(false);
+              setGoogle18Checked(false);
+              setGuidelinesAgreed(false);
+              showToast(
+                lang === 'bn'
+                  ? 'ঐচ্ছিক ব্রাউজার ডেটা (থিম, লোগো, রিংটোন ও কুকি পছন্দ) মুছে ফেলা হয়েছে।'
+                  : 'Optional browser data (theme, uploaded logo, ringtones & cookie preferences) cleared.',
+                'success'
+              );
             }}
             showToast={showToast}
           />
@@ -5527,22 +7812,87 @@ export default function App() {
           />
         )}
 
-        {/* --- 18, 20, 21. LEGAL, SAFETY RULES & SUPPORT PAGES --- */}
+        {/* --- 18, 20, 21. LEGAL, SAFETY RULES & TERMS PAGES --- */}
         {['help', 'terms', 'guidelines'].includes(activeTab) && (
-          <div className="max-w-4xl mx-auto p-8 space-y-6 w-full flex-1">
-            <h1 className="text-3xl font-bold text-white capitalize">{activeTab.replace('-', ' ')}</h1>
-            <div className="p-8 rounded-3xl bg-slate-900 border border-slate-800 text-sm text-slate-300 leading-relaxed space-y-4">
-              <p><strong className="text-white">18+ Strict Eligibility &amp; License Disclaimer:</strong> OrioLiveCall is exclusively for verified adults aged 18+. Use of this site constitutes acceptance of our age requirement, essential security cookies, and safety rules.</p>
-              <p><strong className="text-white">Non-Explicit Safe Content Only:</strong> Sexually explicit, abusive, violent, or illegal uploads, livestreams, and messages are strictly prohibited. Automated keyword filters and human moderation actively review reports.</p>
-              <p><strong className="text-white">Private Content &amp; Privacy-First Defaults:</strong> Private videos and paid premium livestreams enforce server-side access permissions; unauthorized links cannot be accessed. Default messaging rules route unknown senders to Message Requests, and users may block or report anyone anytime.</p>
-              <p><strong className="text-white">WebRTC Calls:</strong> All 1-on-1 live video calls require explicit camera/microphone consent and run peer-to-peer without server video recording.</p>
-              <div className="pt-2">
+          <div className="max-w-4xl mx-auto p-4 sm:p-8 space-y-6 w-full flex-1 text-[#0F172A] dark:text-slate-100">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3">
+                <BrandMark size="sm" alt="OrioLiveCall" />
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] dark:text-white capitalize">
+                    {activeTab.replace('-', ' ')}
+                  </h1>
+                  <p className="text-xs text-[#334155] dark:text-slate-300">
+                    {lang === 'bn'
+                      ? 'OrioLiveCall অফিশিয়াল শর্তাবলী, নিরাপত্তা নীতি এবং বুদ্ধিবৃত্তিক সম্পত্তি সুরক্ষা'
+                      : 'OrioLiveCall Official Terms, Platform Safety Rules & Intellectual Property Notice'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-800 shadow-sm text-sm text-[#334155] dark:text-slate-300 leading-relaxed space-y-4">
+              <p>
+                <strong className="text-[#0F172A] dark:text-white">18+ Strict Eligibility &amp; License Disclaimer:</strong>{' '}
+                OrioLiveCall is exclusively for verified adults aged 18+. Use of this site constitutes acceptance of our age requirement, essential security cookies, and safety rules.
+              </p>
+              <p>
+                <strong className="text-[#0F172A] dark:text-white">Sensitive Content Policy (18+):</strong>{' '}
+                {contentPolicy.allowSensitiveContent
+                  ? 'Adult/sensitive 18+ content is currently allowed on this website for consenting adults.'
+                  : 'Sensitive adult content filtering is currently active.'}{' '}
+                Harmful, violent, underage, self-harm, and scam/illegal uploads, livestreams, and messages remain strictly prohibited at all times.
+              </p>
+              <p>
+                <strong className="text-[#0F172A] dark:text-white">Private Content &amp; Privacy-First Defaults:</strong>{' '}
+                Private rooms enforce server-side access permissions; unauthorized links cannot be accessed. Default messaging rules route unknown senders to Message Requests, and users may block or report anyone anytime inside the app.
+              </p>
+              <p>
+                <strong className="text-[#0F172A] dark:text-white">WebRTC Calls &amp; No Secret Recording:</strong>{' '}
+                All 1-on-1 live video and audio calls require explicit camera/microphone consent, activate media only during calls, and stop tracks immediately when a call ends without secret recording.
+              </p>
+
+              {/* STRICT ANTI-COPY & UNAUTHORIZED LINKING NOTICE */}
+              <div className="p-5 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-rose-500/35 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-extrabold text-[#0F172A] dark:text-white flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'বুদ্ধিবৃত্তিক সম্পত্তি ও অননুমোদিত লিংকিং নিষেধাজ্ঞা'
+                        : 'Intellectual Property & Unauthorized Linking'}
+                    </span>
+                  </h2>
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200">
+                    No Cloning / No Framing
+                  </span>
+                </div>
+                <ul className="space-y-1.5 text-xs sm:text-sm text-[#334155] dark:text-slate-200 list-disc pl-5">
+                  <li>
+                    {lang === 'bn'
+                      ? 'OrioLiveCall-এর সমস্ত ডিজাইন, UI লেআউট, কাস্টম কোড, ব্র্যান্ডিং এবং লোগো সংরক্ষিত বুদ্ধিবৃত্তিক সম্পত্তি।'
+                      : 'All design, UI layout, custom code, branding, and logos of OrioLiveCall are protected intellectual property.'}
+                  </li>
+                  <li>
+                    {lang === 'bn'
+                      ? 'লিখিত অনুমতি ছাড়া এই ওয়েবসাইটের ডিজাইন, কোড বা অ্যাসেট কপি করা, ক্লোন করা, স্ক্র্যাপিং করা, পুনঃপ্রকাশ বা পুনঃবণ্টন করা কঠোরভাবে নিষিদ্ধ।'
+                      : 'Copying, cloning, scraping, reproducing, or redistributing the website design, code, or assets without explicit written permission is strictly prohibited.'}
+                  </li>
+                  <li>
+                    {lang === 'bn'
+                      ? 'অনুমতি ছাড়া বহিরাগত ওয়েবসাইট বা অ্যাপ থেকে OrioLiveCall-এ লিংকিং, ফ্রেমিং বা এম্বেডিং করা নিষিদ্ধ এবং এর ফলে সংশ্লিষ্ট সাইট বা অ্যাকাউন্ট ব্লক, অ্যাক্সেস সীমিতকরণ বা টেকডাউন পদক্ষেপ নেওয়া হতে পারে।'
+                      : 'Linking, framing, or embedding OrioLiveCall from unauthorized external websites or apps without permission is prohibited and may result in blocking, access restriction, or takedown action against the offending site/account.'}
+                  </li>
+                </ul>
+              </div>
+
+              <div className="pt-2 flex flex-wrap gap-2">
                 <button
                   onClick={() => setActiveTab('privacy-policy')}
-                  className="px-4 py-2 rounded-xl bg-purple-600/30 border border-purple-500/50 text-purple-200 text-xs font-bold hover:bg-purple-600/50 transition-all flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Shield className="w-4 h-4 text-purple-400" />
-                  <span>Open Security &amp; Privacy Center (with Live Widget)</span>
+                  <Shield className="w-4 h-4" />
+                  <span>{lang === 'bn' ? 'প্রাইভেসি পলিসি খুলুন (/privacy)' : 'Open Privacy Policy (/privacy)'}</span>
                 </button>
               </div>
             </div>
@@ -5576,9 +7926,61 @@ export default function App() {
                 </div>
               </div>
               <div className="p-6 rounded-3xl bg-slate-900 border border-slate-800 space-y-2">
-                <div className="text-xs text-slate-400">Automated Safety Filter</div>
-                <div className="text-2xl font-bold text-purple-400">Active</div>
+                <div className="text-xs text-slate-400">Sensitive Content (18+)</div>
+                <div className={`text-xl font-bold ${contentPolicy.allowSensitiveContent ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {contentPolicy.allowSensitiveContent ? 'Allowed (18+)' : 'Filtered'}
+                </div>
               </div>
+            </div>
+
+            <div className="p-6 rounded-3xl bg-slate-900 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">Auto-Approve Uploads (No Manual Queue)</h2>
+                <p className="text-xs text-slate-300 max-w-2xl">
+                  When enabled, regular videos, shorts, comments, and posts publish immediately without waiting for manual admin review. Illegal and severe harm protections (underage, self-harm, violence/gore, terrorism, scams/phishing) always stay permanently ON.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingContentPolicy}
+                onClick={() => handleToggleAutoApprove(!contentPolicy.autoApproveContent)}
+                className={`shrink-0 px-5 py-2.5 rounded-xl text-xs font-bold border transition-all ${
+                  contentPolicy.autoApproveContent
+                    ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200 hover:bg-emerald-600/35'
+                    : 'bg-slate-800 border-slate-600 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                {savingContentPolicy
+                  ? 'Saving...'
+                  : contentPolicy.autoApproveContent
+                  ? 'Auto-Approve ON'
+                  : 'Manual Review ON'}
+              </button>
+            </div>
+
+            <div className="p-6 rounded-3xl bg-slate-900 border border-purple-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">Allow Sensitive Content (18+)</h2>
+                <p className="text-xs text-slate-300 max-w-2xl">
+                  When enabled, adult/sensitive 18+ text and uploads are permitted across the website. Severe safety protections against harmful, violent, underage, self-harm, and scam/illegal content always stay permanently ON.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingContentPolicy}
+                onClick={() => handleToggleSensitiveContent(!contentPolicy.allowSensitiveContent)}
+                className={`shrink-0 px-5 py-2.5 rounded-xl text-xs font-bold border transition-all ${
+                  contentPolicy.allowSensitiveContent
+                    ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200 hover:bg-emerald-600/35'
+                    : 'bg-slate-800 border-slate-600 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                {savingContentPolicy
+                  ? 'Saving...'
+                  : contentPolicy.allowSensitiveContent
+                  ? 'Enabled · Click to Filter'
+                  : 'Filtered · Click to Allow'}
+              </button>
             </div>
 
             <div className="p-6 rounded-3xl bg-slate-900 border border-slate-800 space-y-4">
@@ -5839,14 +8241,7 @@ export default function App() {
             }}
             onStartDirectCall={(peerId, peerName, callType, peerProfileId, peerAvatar) => {
               setShowReferenceLoginModal(false);
-              setActiveInstagramCall({
-                partnerId: peerId,
-                partnerName: peerName || peerId,
-                partnerProfileId: peerProfileId || (peerId.startsWith('ORI-') ? peerId : 'ORI-100204'),
-                partnerAvatar: peerAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-                callType: callType || 'video',
-                isIncoming: false,
-              });
+              startDirectCall(peerId, peerName, callType || 'video', peerProfileId, peerAvatar);
             }}
             onGoogleSignIn={handleGoogleSignIn}
             onOpenPrivacyPage={() => {
@@ -5985,145 +8380,159 @@ export default function App() {
         </div>
       )}
 
-      <footer className="py-6 px-6 border-t border-slate-800/80 text-center text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-center gap-4 flex-wrap">
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg overflow-hidden bg-[#05060f] border border-purple-500/40 shrink-0">
-            <img
-              src="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg"
-              alt="OrioLiveCall"
-              className="w-[27.2222px] h-full object-cover translate-x-[70%] scale-[2.65]"
-            />
+      <footer className="relative z-10 bg-white/95 dark:bg-[#05060f]/90 backdrop-blur-xl pt-6 pb-24 sm:pb-24 px-6 sm:pr-44 border-t border-[#CBD5E1] dark:border-white/[0.08] text-center text-xs text-[#334155] dark:text-slate-300 flex flex-col items-center justify-center gap-3 transition-colors duration-200">
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-4 flex-wrap">
+          <div className="flex items-center gap-2.5 text-[#0F172A] dark:text-slate-200 font-medium">
+            <BrandMark size="xs" alt="OrioLiveCall" eager={false} />
+            <p>{t.rightsReserved}</p>
           </div>
-          <p>{t.rightsReserved}</p>
+          <div className="flex items-center gap-3 text-xs flex-wrap justify-center">
+            <a
+              href="#privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('privacy-policy');
+              }}
+              className="text-indigo-700 dark:text-purple-300 hover:text-indigo-900 dark:hover:text-white font-bold underline flex items-center gap-1"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'প্রাইভেসি পলিসি' : 'Privacy Policy'}</span>
+            </a>
+            <span>·</span>
+            <button onClick={() => setActiveTab('terms')} className="text-[#334155] dark:text-slate-300 hover:text-[#0F172A] dark:hover:text-white font-medium cursor-pointer">Terms</button>
+            <span>·</span>
+            <button onClick={() => setActiveTab('guidelines')} className="text-[#334155] dark:text-slate-300 hover:text-[#0F172A] dark:hover:text-white font-medium cursor-pointer">Guidelines</button>
+            <span>·</span>
+            <a
+              href="https://asiaso.org/4/b1b9dd246c5bb5bcda264d4da82a4ced"
+              target="_blank"
+              rel="noopener noreferrer sponsored"
+              onClick={() => {
+                recordAdRuntimeEvent({
+                  slot: 'Footer Sponsored Ad Link',
+                  url: 'https://asiaso.org/4/b1b9dd246c5bb5bcda264d4da82a4ced',
+                  targetBlank: true,
+                  status: 'opened',
+                });
+              }}
+              className="text-amber-700 dark:text-amber-300 hover:text-amber-900 dark:hover:text-amber-200 font-semibold flex items-center gap-1"
+              title="Sponsored Ad / বিজ্ঞাপন"
+            >
+              <span>{lang === 'bn' ? 'বিজ্ঞাপন (Sponsored)' : 'Sponsored Ad'}</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
         </div>
-        <div className="flex items-center gap-3 text-xs flex-wrap justify-center">
-          <button
-            onClick={() => setActiveTab('privacy-policy')}
-            className="text-purple-400 hover:text-purple-300 font-semibold underline flex items-center gap-1"
-          >
-            <Shield className="w-3.5 h-3.5" />
-            <span>Security &amp; Privacy Policy</span>
-          </button>
-          <span>·</span>
-          <button onClick={() => setActiveTab('terms')} className="text-slate-400 hover:text-white">Terms</button>
-          <span>·</span>
-          <button onClick={() => setActiveTab('guidelines')} className="text-slate-400 hover:text-white">Guidelines</button>
-          <span>·</span>
-          <a
-            href="https://asiaso.org/4/b1b9dd246c5bb5bcda264d4da82a4ced"
-            target="_blank"
-            rel="noopener noreferrer sponsored"
-            className="text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1"
-            title="Sponsored Ad / বিজ্ঞাপন"
-          >
-            <span>{lang === 'bn' ? 'বিজ্ঞাপন (Sponsored)' : 'Sponsored Ad'}</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-        </div>
+        <p className="max-w-3xl text-[11px] text-[#334155] dark:text-slate-400 leading-relaxed">
+          {lang === 'bn'
+            ? 'বুদ্ধিবৃত্তিক সম্পত্তি ও লিংকিং সতর্কতা: অনুমতি ছাড়া OrioLiveCall-এর ডিজাইন, কোড বা ব্র্যান্ডিং কপি, ক্লোন, ফ্রেমিং বা অননুমোদিত বহিরাগত লিংকিং সম্পূর্ণ নিষিদ্ধ এবং ব্লক বা টেকডাউনের আওতাভুক্ত।'
+            : 'Intellectual Property & Anti-Linking Notice: Copying, cloning, scraping, framing, or unauthorized external linking to OrioLiveCall design, code, or branding is strictly prohibited and subject to access restriction, blocking, or takedown action.'}
+        </p>
       </footer>
 
-      {/* --- FLOATING SECURITY & PRIVACY GUARDIAN WIDGET BADGE (AVAILABLE ON EVERY PAGE) --- */}
+      {/* --- FLOATING CALL PRIVACY NOTICE & QUICK SETTINGS WIDGET --- */}
       {!isFullscreen && (
         <div className="fixed z-40 transition-all bottom-20 left-4 sm:left-6">
           <button
             onClick={() => setShowFloatingSecurityWidget(true)}
-            className="group flex items-center gap-2 px-3 py-2 rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-purple-500/40 hover:border-purple-400 text-white shadow-xl shadow-purple-950/40 hover:shadow-purple-600/25 transition-all text-xs font-bold"
-            title="Open Security & Privacy Guardian Widget"
+            className="group flex items-center gap-2 px-3 py-2 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border border-[#CBD5E1] dark:border-purple-500/40 hover:border-indigo-500 text-[#0F172A] dark:text-white shadow-xl transition-all text-xs font-bold cursor-pointer"
+            title="Open Call Privacy Notice & Quick Controls"
           >
-            <div className="w-6 h-6 rounded-lg bg-purple-600/30 border border-purple-500/50 flex items-center justify-center text-purple-300 group-hover:scale-105 transition-transform">
-              <Shield className="w-3.5 h-3.5 text-emerald-400" />
+            <div className="w-6 h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center group-hover:scale-105 transition-transform">
+              <Shield className="w-3.5 h-3.5" />
             </div>
             <div className="text-left leading-tight">
-              <div className="flex items-center gap-1.5 text-[11px]">
-                <span>Privacy Widget</span>
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <div className="flex items-center gap-1.5 text-[11px] text-[#0F172A] dark:text-white">
+                <span>Call Privacy Notice</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
               </div>
-              <div className="text-[9px] text-purple-300 font-mono">
-                {ageVerifyStatus?.verified ? '18+ Verified ✓' : 'Zero Recording Active'}
+              <div className="text-[9px] text-[#334155] dark:text-slate-300 font-medium">
+                {ageVerifyStatus?.verified ? '18+ Confirmed • No Secret Recording' : 'Camera & Mic Only in Calls'}
               </div>
             </div>
           </button>
         </div>
       )}
 
-      {/* --- POPUP PRIVACY GUARDIAN WIDGET MODAL --- */}
+      {/* --- POPUP CALL PRIVACY NOTICE & CONTROLS MODAL --- */}
       {showFloatingSecurityWidget && (
         <div
           onClick={(e) => {
             if (e.target === e.currentTarget) setShowFloatingSecurityWidget(false);
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xl p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xl p-4"
         >
-          <div className="w-full max-w-lg p-6 sm:p-7 rounded-3xl bg-slate-900 border border-purple-500/50 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+          <div className="w-full max-w-lg p-6 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-slate-700 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto text-[#0F172A] dark:text-white">
+            <div className="flex items-center justify-between pb-3 border-b border-[#CBD5E1] dark:border-slate-800">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-purple-600/25 border border-purple-500/40 flex items-center justify-center text-purple-300">
-                  <Shield className="w-5 h-5 text-emerald-400" />
+                <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                  <Shield className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
-                    <span>OrioLiveCall Privacy Guardian Widget</span>
-                    <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">ACTIVE</span>
+                  <h3 className="text-sm font-extrabold text-[#0F172A] dark:text-white">
+                    OrioLiveCall Privacy Notice
                   </h3>
-                  <p className="text-[10px] text-purple-300">Adult 18+ Certified · WebRTC Zero-Recording Standard</p>
+                  <p className="text-[11px] text-[#334155] dark:text-slate-300">
+                    Camera &amp; Mic Active Only During Calls • No Built-In Secret Recording
+                  </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowFloatingSecurityWidget(false)}
-                className="p-1.5 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
+                className="p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0F172A] dark:text-slate-300 hover:bg-slate-200 dark:hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-1">
-                <div className="text-[10px] text-slate-400">Caller Profile ID</div>
-                <div className="font-bold text-white font-mono">{user.profileId || user.userId}</div>
-                <div className="text-[10px] text-emerald-400">Identity Shielded</div>
+              <div className="p-3 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[10px] text-[#334155] dark:text-slate-400">Caller Profile ID</div>
+                <div className="font-bold text-[#0F172A] dark:text-white font-mono">{user.profileId || user.userId}</div>
+                <div className="text-[10px] text-[#334155] dark:text-slate-300">Session routing ID</div>
               </div>
-              <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-1">
-                <div className="text-[10px] text-slate-400">WebRTC Video Call</div>
-                <div className="font-bold text-emerald-400">Zero Recording</div>
-                <div className="text-[10px] text-slate-400">P2P Encrypted</div>
+              <div className="p-3 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[10px] text-[#334155] dark:text-slate-400">Camera &amp; Microphone</div>
+                <div className="font-bold text-emerald-700 dark:text-emerald-400">Calls Only</div>
+                <div className="text-[10px] text-[#334155] dark:text-slate-300">No background recording</div>
               </div>
-              <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-1">
-                <div className="text-[10px] text-slate-400">18+ Age Assurance</div>
-                <div className="font-bold text-purple-300">{ageVerifyStatus?.verified ? '18+ Verified' : 'Check Required'}</div>
-                <div className="text-[10px] text-slate-400">Hashed ID Protection</div>
+              <div className="p-3 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[10px] text-[#334155] dark:text-slate-400">18+ Confirmation</div>
+                <div className="font-bold text-[#0F172A] dark:text-purple-300">{ageVerifyStatus?.verified ? '18+ Confirmed' : 'Check Required'}</div>
+                <div className="text-[10px] text-[#334155] dark:text-slate-300">Self-confirmed access</div>
               </div>
-              <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 space-y-1">
-                <div className="text-[10px] text-slate-400">Cloud Storage</div>
-                <div className="font-bold text-indigo-300">Firebase Zero-Trust</div>
-                <div className="text-[10px] text-slate-400">Authenticated Access</div>
+              <div className="p-3 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-1">
+                <div className="text-[10px] text-[#334155] dark:text-slate-400">Local Preferences</div>
+                <div className="font-bold text-indigo-700 dark:text-indigo-300">Browser Storage</div>
+                <div className="text-[10px] text-[#334155] dark:text-slate-300">Theme, logo &amp; ringtones</div>
               </div>
             </div>
 
             {/* Quick Live Toggles in Modal */}
-            <div className="p-3.5 rounded-2xl bg-slate-950 border border-purple-500/20 space-y-2.5 text-xs">
+            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-2.5 text-xs">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="font-bold text-white">Show Online Status</div>
-                  <div className="text-[10px] text-slate-400">Control if peers can see when you are active.</div>
+                  <div className="font-bold text-[#0F172A] dark:text-white">Show Online Status</div>
+                  <div className="text-[10px] text-[#334155] dark:text-slate-400">Control if peers can see when you are active.</div>
                 </div>
                 <button
                   type="button"
                   onClick={() => handleUpdateExtendedPrivacy({ showOnlineStatus: !msgPrivacy.showOnlineStatus })}
-                  className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 ${msgPrivacy.showOnlineStatus ? 'bg-emerald-500' : 'bg-slate-700'}`}
+                  className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${msgPrivacy.showOnlineStatus ? 'bg-emerald-600' : 'bg-slate-400 dark:bg-slate-700'}`}
                 >
                   <div className={`w-5 h-5 rounded-full bg-white transition-transform ${msgPrivacy.showOnlineStatus ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
               </div>
 
-              <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+              <div className="flex items-center justify-between pt-1 border-t border-[#CBD5E1] dark:border-slate-800/80">
                 <div>
-                  <div className="font-bold text-white">Appear in Global Friends</div>
-                  <div className="text-[10px] text-slate-400">Public directory discovery toggle.</div>
+                  <div className="font-bold text-[#0F172A] dark:text-white">Appear in Global Friends</div>
+                  <div className="text-[10px] text-[#334155] dark:text-slate-400">Public directory discovery toggle.</div>
                 </div>
                 <button
                   type="button"
                   onClick={() => handleUpdateExtendedPrivacy({ showInGlobalFriends: !msgPrivacy.showInGlobalFriends })}
-                  className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 ${msgPrivacy.showInGlobalFriends ? 'bg-purple-600' : 'bg-slate-700'}`}
+                  className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${msgPrivacy.showInGlobalFriends ? 'bg-indigo-600' : 'bg-slate-400 dark:bg-slate-700'}`}
                 >
                   <div className={`w-5 h-5 rounded-full bg-white transition-transform ${msgPrivacy.showInGlobalFriends ? 'translate-x-5' : 'translate-x-0'}`} />
                 </button>
@@ -6136,17 +8545,29 @@ export default function App() {
                   setShowFloatingSecurityWidget(false);
                   setActiveTab('privacy-policy');
                 }}
-                className="flex-1 py-2.5 px-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <span>Full Security Center</span>
+                <span>Open Full Privacy Policy (/privacy)</span>
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* --- GLOBAL OFFLINE BANNER (SHOWN ONLY WHEN DISCONNECTED) --- */}
+      {!isBrowserOnline && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[90] px-4 py-2 rounded-full bg-rose-950/95 border border-rose-500/50 text-rose-100 text-xs font-bold shadow-2xl flex items-center gap-2 backdrop-blur-md">
+          <span className="w-2 h-2 rounded-full bg-rose-400" />
+          <span>
+            {lang === 'bn'
+              ? 'আপনি অফলাইনে আছেন — ইন্টারনেট ফিরলে কল ও AI চালু হবে।'
+              : 'You are offline — calls & AI will resume when reconnected.'}
+          </span>
+        </div>
+      )}
+
       {/* --- FLOATING ORIO AI HELP CENTER (VISIBLE ACROSS ALL PAGES, NON-BLOCKING) --- */}
-      {!isFullscreen && (
+      {!isFullscreen && !activeInstagramCall && chatState !== 'connected' && chatState !== 'reconnecting' && chatState !== 'confirming' && (
         <OrioAiHelpCenter
           lang={lang}
           onChangeLang={setLang}
@@ -6154,23 +8575,44 @@ export default function App() {
           userName={user.name}
           balance={0}
           activeSubsCount={0}
+          isOnline={isBrowserOnline}
+          socketConnected={socketConnected}
+          socket={socket}
           onNavigateTab={(tab) => setActiveTab(tab as any)}
-          bottomOffsetClass="bottom-5"
+          onExecuteAction={handleOrioAiAction}
+          bottomOffsetClass="bottom-16"
           showToast={showToast}
         />
       )}
 
-      {/* --- INSTAGRAM / FACETIME 1:1 LIVE VIDEO CALLING MODAL --- */}
+      {/* --- PERSISTENT GLOBAL IN-CALL MUSIC CENTER & NOTIFICATION-STYLE FLOATING BAR --- */}
+      <InCallMusicPlayer
+        drawerOpen={showCallMusicDrawer}
+        onCloseDrawer={() => setShowCallMusicDrawer(false)}
+        onOpenDrawer={() => {
+          setShowCallMusicDrawer(true);
+          setShowCallSettings(false);
+          setShowFilterMenu(false);
+        }}
+        stopSignal={callMusicStopSignal}
+        onPlaybackChange={handleCallMusicPlaybackChange}
+        lang={lang}
+        showToast={showToast}
+      />
+
+      {/* --- REAL 1:1 LIVE WEBRTC VIDEO / VOICE CALLING MODAL --- */}
       {activeInstagramCall && (
         <InstagramVideoCallingModal
           session={activeInstagramCall}
-          currentUserId={user.email || user.userId || 'guest-user'}
+          currentUserId={firebaseUser?.email || user.email || user.userId || 'guest-user'}
           currentUserName={user.name || 'User'}
-          currentUserProfileId={user.profileId || 'ORI-100001'}
+          currentUserProfileId={user.profileId || user.userId || 'ORI-USER'}
+          currentUserAvatar={user.avatar}
           socket={socket}
+          iceServers={webrtcConfig.iceServers}
           onEndCall={() => {
+            stopIncomingCallRingtone();
             setActiveInstagramCall(null);
-            showToast('Call ended.', 'info');
           }}
           showToast={showToast}
         />
@@ -6194,20 +8636,13 @@ export default function App() {
               <X className="w-4 h-4" />
             </button>
 
-            <div className="flex items-center gap-3 pr-8">
-              <div className="w-12 h-12 rounded-2xl bg-white flex items-center justify-center shadow-lg shrink-0">
-                <svg className="w-7 h-7" viewBox="0 0 24 24">
-                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-                </svg>
-              </div>
-              <div>
+            <div className="flex flex-col items-center text-center gap-2.5 pt-1">
+              <BrandMark size="xl" alt="OrioLiveCall" className="!w-16 !h-16 !rounded-2xl" />
+              <div className="min-w-0">
                 <h2 className="text-base font-extrabold text-white leading-tight">
                   Welcome to OrioLiveCall
                 </h2>
-                <p className="text-[11px] text-purple-300">
+                <p className="text-[11px] text-purple-300 mt-0.5">
                   গুগল দিয়ে লগইন করুন • Sign in with Google
                 </p>
               </div>
@@ -6284,6 +8719,80 @@ export default function App() {
         currentGoogleId="GID-806935480144-901"
         showToast={showToast}
       />
+
+      <AdAuditInspectorDrawer
+        open={adDebugOpen}
+        onClose={() => setAdDebugOpen(false)}
+      />
+
+      {/* --- REWARD SPONSORED AD GATE MODAL FOR FREE VIDEO CONNECT --- */}
+      {showRewardAdModal && (
+        <div
+          role="dialog"
+          aria-label="Reward Unlock: Free Video Connect"
+          onClick={() => setShowRewardAdModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xl p-4 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm sm:max-w-md p-5 sm:p-6 rounded-3xl bg-white dark:bg-slate-900 border border-[#CBD5E1] dark:border-purple-500/50 shadow-2xl space-y-4 text-[#0F172A] dark:text-white animate-in fade-in zoom-in-95 duration-200"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-2xl bg-gradient-to-tr from-purple-600 to-pink-600 text-white flex items-center justify-center shadow-lg shadow-purple-600/30">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-[#0F172A] dark:text-white">
+                    {lang === 'bn' ? 'রিওয়ার্ড আনলক: ফ্রি ভিডিও কানেক্ট' : 'Reward Unlock: Free Video Connect'}
+                  </h3>
+                  <p className="text-[11px] text-[#334155] dark:text-slate-400">
+                    {lang === 'bn' ? 'স্পন্সরড অ্যাড দেখে ফ্রি কল শুরু করুন' : 'Sponsored Reward Access'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRewardAdModal(false)}
+                className="p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800 space-y-2 text-xs text-[#334155] dark:text-slate-300">
+              <p className="font-semibold text-[#0F172A] dark:text-white">
+                {lang === 'bn'
+                  ? 'বিনামূল্যে লাইভ ভিডিও কানেক্ট সেশন চালু রাখতে একটি কুইক স্পন্সরড রিওয়ার্ড অ্যাড দেখুন।'
+                  : 'Watch a quick sponsored ad reward to enter Free Video Connect.'}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'অ্যাড ট্যাব খোলার পর আপনি সাথে সাথে লাইভ কল রুমে প্রবেশ করবেন এবং কল চলাকালীন কোনো বাধা আসবে না।'
+                  : 'Clicking the button below opens the sponsored partner link in a new tab and unlocks your call session for this visit.'}
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleWatchRewardAdAndEnter}
+                className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-purple-600 via-pink-600 to-purple-600 hover:brightness-110 text-white text-xs font-extrabold shadow-xl shadow-purple-600/30 flex items-center justify-center gap-2 cursor-pointer transition-all"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>{lang === 'bn' ? 'স্পন্সরড রিওয়ার্ড দেখে প্রবেশ করুন' : 'Watch Sponsored Reward & Enter'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRewardAdModal(false)}
+                className="py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-300 text-xs font-bold cursor-pointer transition-colors"
+              >
+                {lang === 'bn' ? 'বাতিল' : 'Cancel'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

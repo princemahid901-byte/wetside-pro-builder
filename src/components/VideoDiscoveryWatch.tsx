@@ -691,7 +691,7 @@ export const VideoDiscoveryWatch: React.FC<Props> = ({
                     <div className="space-y-1.5">
                       <h3
                         onClick={() => openVideoWatch(vid)}
-                        className="font-bold text-white text-sm line-clamp-2 cursor-pointer hover:text-purple-300"
+                        className="font-bold text-white text-sm line-clamp-2 cursor-pointer hover:text-purple-700 dark:hover:text-purple-300"
                       >
                         {vid.title}
                       </h3>

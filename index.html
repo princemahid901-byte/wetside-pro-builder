@@ -2,14 +2,73 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="google-site-verification" content="vJFivUtPQB8Ke-WxRXwkW0x59_EnY59hvT8wlfdCsH8" />
+    <meta name="theme-color" content="#090b16" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="OrioCall" />
+    <meta name="copyright" content="OrioLiveCall — Protected UI, Code, Branding &amp; Logos" />
+    <script data-cfasync="false">
+      (function () {
+        try {
+          if (window.top && window.top !== window.self) {
+            var isSameOrigin = false;
+            try {
+              isSameOrigin = window.top.location.origin === window.self.location.origin;
+            } catch (_) {}
+
+            var ancestorOrigin = '';
+            try {
+              if (window.location.ancestorOrigins && window.location.ancestorOrigins.length > 0) {
+                ancestorOrigin = String(
+                  window.location.ancestorOrigins[window.location.ancestorOrigins.length - 1] || ''
+                );
+              }
+            } catch (_) {}
+
+            var ref = '';
+            try {
+              ref = String(document.referrer || '');
+            } catch (_) {}
+
+            var parentHint = (ancestorOrigin || ref).toLowerCase();
+            var isTrustedPreview =
+              /(^https?:\/\/)?([a-z0-9-]+\.)*(aistudio\.google\.com|ai\.studio|googleusercontent\.com|usercontent\.goog|cloud\.goog|run\.app|localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(
+                parentHint
+              );
+
+            if (!isSameOrigin && !isTrustedPreview) {
+              if (parentHint) {
+                window.__orioUnauthorizedFrame = true;
+              }
+              try {
+                window.top.location = window.self.location.href;
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <link rel="manifest" href="/manifest.json" />
     <title>OrioLiveCall — Meet the World. Talk for Free.</title>
     <meta name="description" content="Global random one-to-one live video chat platform for verified adults. Meet people worldwide instantly and securely." />
     <meta property="og:title" content="OrioLiveCall — Meet the World. Talk Beyond Borders." />
     <meta property="og:description" content="Global random one-to-one live video chat platform for verified adults. Meet people worldwide instantly and securely." />
     <meta property="og:type" content="website" />
-    <meta property="og:image" content="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg" />
-    <link rel="icon" type="image/jpeg" href="/assets/aistudio/7fe1f9ca-cea4-4205-ad16-563ba4b11d39_3bbe7aa0.jpg" />
+    <meta property="og:image" content="/logo.png" />
+    <link rel="icon" type="image/png" href="/logo.png" />
+    <link rel="apple-touch-icon" href="/logo.png" />
+    <script data-cfasync="false">
+      try {
+        var savedBrandLogo = window.localStorage.getItem('orio_brand_logo');
+        if (savedBrandLogo && savedBrandLogo.indexOf('data:image/') === 0) {
+          var fav = document.querySelector('link[rel="icon"]');
+          if (fav) fav.setAttribute('href', savedBrandLogo);
+        }
+      } catch (_) {}
+    </script>
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -59,8 +118,46 @@
       }
     </style>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <script data-cfasync="false">
+      try {
+        window.addEventListener('error', function (event) {
+          try {
+            var target = event && event.target;
+            if (target && target.tagName === 'SCRIPT' && target.src && target.src.indexOf('5gvci.com') !== -1) {
+              if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+            }
+          } catch (_) {}
+        }, true);
+        window.addEventListener('unhandledrejection', function (event) {
+          try {
+            var reason = event && event.reason;
+            var text = String((reason && (reason.stack || reason.message)) || reason || '');
+            if (text.indexOf('5gvci.com') !== -1 && event.preventDefault) {
+              event.preventDefault();
+            }
+          } catch (_) {}
+        });
+
+        var isFreeVideoPage = false;
+        try {
+          isFreeVideoPage =
+            window.location.hash === '#video-connect' ||
+            window.localStorage.getItem('oriolivecall_call_page_open') === '1';
+        } catch (_) {}
+
+        if (!isFreeVideoPage) {
+          var s = document.createElement('script');
+          s.id = 'orio-push-tag-12549053';
+          s.src = 'https://5gvci.com/act/files/tag.min.js?z=12549053';
+          s.setAttribute('data-cfasync', 'false');
+          s.async = true;
+          s.onerror = function () {};
+          (document.head || document.documentElement).appendChild(s);
+        }
+      } catch (_) {}
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] antialiased selection:bg-purple-600 selection:text-white min-h-screen flex flex-col">
+  <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] antialiased selection:bg-purple-600 selection:text-white min-h-screen flex flex-col transition-colors duration-200">
     <div id="root" class="flex-1 flex flex-col min-h-0"></div>
 
     <div id="real-native-banner-wrap">

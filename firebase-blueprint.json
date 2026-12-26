@@ -429,6 +429,8 @@
         "clientMsgId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "parentType": { "type": "string", "enum": ["global", "group"] },
         "parentMessageId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentReplyId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyToReplyAuthor": { "type": "string", "maxLength": 100 },
         "groupId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "replyPreview": { "type": "string", "maxLength": 240 },
         "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },

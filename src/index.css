@@ -1,15 +1,73 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --bg-page: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --border-subtle: #CBD5E1;
+  --text-primary: #0F172A;
+  --text-secondary: #334155;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+
+.dark {
+  --bg-page: #020617;
+  --bg-surface: #0f172a;
+  --border-subtle: #1e293b;
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+}
+
 @layer base {
+  html,
+  body,
+  #root {
+    min-height: 100vh;
+    min-height: 100dvh;
+    width: 100%;
+    max-width: 100vw;
+    overflow-x: hidden;
+  }
+
+  html.orio-call-fullscreen,
+  html.orio-call-fullscreen body {
+    width: 100vw;
+    height: 100dvh;
+    min-height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  html.orio-call-fullscreen #real-native-banner-wrap,
+  html.orio-call-fullscreen #real-banner-468x60 {
+    display: none !important;
+  }
+
   body {
     font-family: 'Plus Jakarta Sans', 'DM Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  /* Force all text elements to be 100% visible and opaque at all times without requiring hover */
+  p, span:not(.orio-logo-fx), label, div, h1, h2, h3, h4, h5, h6, a, button {
+    opacity: 1 !important;
+  }
+}
+
+.orio-scroll-container {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  min-height: 0;
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -91,3 +149,703 @@
   animation: enterIconNudge 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@keyframes antigravityFloatVideo {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1.1) rotate(-0.8deg);
+  }
+  25% {
+    transform: translate3d(-2%, -2.8%, 0) scale(1.14) rotate(0.45deg);
+  }
+  50% {
+    transform: translate3d(1.6%, -4%, 0) scale(1.16) rotate(0.9deg);
+  }
+  75% {
+    transform: translate3d(2.2%, -1.4%, 0) scale(1.12) rotate(-0.35deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1.1) rotate(-0.8deg);
+  }
+}
+
+@keyframes antigravityOrbDriftA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(48px, -38px, 0) scale(1.16);
+  }
+}
+
+@keyframes antigravityOrbDriftB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-44px, 34px, 0) scale(1.14);
+  }
+}
+
+@keyframes antigravityPreviewFloat {
+  0%, 100% {
+    transform: translate3d(0, 2px, 0) scale(1.06);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) scale(1.1);
+  }
+}
+
+.animate-antigravity-bg {
+  animation: antigravityFloatVideo 16s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-antigravity-orb-a {
+  animation: antigravityOrbDriftA 14s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-antigravity-orb-b {
+  animation: antigravityOrbDriftB 18s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-antigravity-preview {
+  animation: antigravityPreviewFloat 7s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes splashRingSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes splashRingReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes splashCoreFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.96;
+  }
+  50% {
+    transform: translate3d(0, -6px, 0) scale(1.035);
+    opacity: 1;
+  }
+}
+
+@keyframes splashShimmerSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes splashFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splashGlowBreath {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.8;
+    transform: scale(1.08);
+  }
+}
+
+.animate-splash-ring {
+  animation: splashRingSpin 9s linear infinite;
+  will-change: transform;
+}
+
+.animate-splash-ring-reverse {
+  animation: splashRingReverse 13s linear infinite;
+  will-change: transform;
+}
+
+.animate-splash-core {
+  animation: splashCoreFloat 3.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-shimmer {
+  animation: splashShimmerSweep 1.55s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform;
+}
+
+.animate-splash-fade-up {
+  animation: splashFadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-splash-glow {
+  animation: splashGlowBreath 4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes splashAuroraOne {
+  0%, 100% {
+    transform: translate3d(-6%, -4%, 0) scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(8%, 6%, 0) scale(1.16);
+    opacity: 0.85;
+  }
+}
+
+@keyframes splashAuroraTwo {
+  0%, 100% {
+    transform: translate3d(6%, 5%, 0) scale(1.06);
+    opacity: 0.5;
+  }
+  50% {
+    transform: translate3d(-8%, -6%, 0) scale(0.96);
+    opacity: 0.82;
+  }
+}
+
+@keyframes splashAuroraThree {
+  0%, 100% {
+    transform: translate3d(0%, 8%, 0) scale(0.95);
+    opacity: 0.4;
+  }
+  50% {
+    transform: translate3d(4%, -8%, 0) scale(1.12);
+    opacity: 0.72;
+  }
+}
+
+@keyframes splashGradientFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes splashDotWave {
+  0%, 80%, 100% {
+    transform: translate3d(0, 0, 0) scale(0.8);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translate3d(0, -5px, 0) scale(1.15);
+    opacity: 1;
+  }
+}
+
+.animate-splash-aurora-1 {
+  animation: splashAuroraOne 7.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-aurora-2 {
+  animation: splashAuroraTwo 8.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-aurora-3 {
+  animation: splashAuroraThree 10s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-gradient-text {
+  background-size: 220% 220%;
+  animation: splashGradientFlow 4.2s ease-in-out infinite;
+}
+
+.animate-splash-dot-1 {
+  animation: splashDotWave 1.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-dot-2 {
+  animation: splashDotWave 1.2s ease-in-out 0.16s infinite;
+  will-change: transform, opacity;
+}
+
+.animate-splash-dot-3 {
+  animation: splashDotWave 1.2s ease-in-out 0.32s infinite;
+  will-change: transform, opacity;
+}
+
+.splash-conic-ring {
+  background: conic-gradient(
+    from 0deg,
+    #7c3aed,
+    #06b6d4,
+    #ec4899,
+    #6366f1,
+    transparent 78%,
+    #7c3aed
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.premium-glass-card {
+  background: linear-gradient(160deg, rgba(15, 18, 34, 0.72), rgba(8, 10, 22, 0.82));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(18px);
+}
+
+@keyframes callRingPulse {
+  0% {
+    transform: scale(0.82);
+    opacity: 0.85;
+  }
+  70% {
+    opacity: 0.25;
+  }
+  100% {
+    transform: scale(1.95);
+    opacity: 0;
+  }
+}
+
+@keyframes callWaveBar {
+  0%, 100% {
+    height: 30%;
+  }
+  50% {
+    height: 100%;
+  }
+}
+
+@keyframes callDotBounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.animate-call-ring-a {
+  animation: callRingPulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.animate-call-ring-b {
+  animation: callRingPulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) 0.65s infinite;
+  will-change: transform, opacity;
+}
+
+.animate-call-ring-c {
+  animation: callRingPulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) 1.3s infinite;
+  will-change: transform, opacity;
+}
+
+.animate-call-wave-bar {
+  animation: callWaveBar 0.9s ease-in-out infinite;
+}
+
+.animate-call-wave-bar-2 {
+  animation: callWaveBar 0.9s ease-in-out 0.22s infinite;
+}
+
+.animate-call-wave-bar-3 {
+  animation: callWaveBar 0.9s ease-in-out 0.44s infinite;
+}
+
+.animate-call-dot {
+  animation: callDotBounce 1.2s ease-in-out infinite;
+}
+
+.animate-call-dot-2 {
+  animation: callDotBounce 1.2s ease-in-out 0.2s infinite;
+}
+
+.animate-call-dot-3 {
+  animation: callDotBounce 1.2s ease-in-out 0.4s infinite;
+}
+
+/* Unified All-Page Deep, Crisp Light Mode Interface (skips .keep-dark, .dark sub-themes, and NEVER hijacks hover:/dark: utilities) */
+html:not(.dark),
+html:not(.dark) body {
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+/* Exact class token matching so dark:bg-slate-* and hover:bg-slate-* are NEVER clobbered! */
+html:not(.dark) main :is(
+  [class~="bg-slate-950"],
+  [class~="bg-slate-950/60"],
+  [class~="bg-slate-950/62"],
+  [class~="bg-slate-950/68"],
+  [class~="bg-slate-950/70"],
+  [class~="bg-slate-950/80"],
+  [class~="bg-slate-950/85"],
+  [class~="bg-slate-950/90"],
+  [class~="bg-slate-950/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) {
+  background-color: var(--bg-page);
+}
+
+html:not(.dark) main :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/50"],
+  [class~="bg-slate-900/60"],
+  [class~="bg-slate-900/62"],
+  [class~="bg-slate-900/65"],
+  [class~="bg-slate-900/68"],
+  [class~="bg-slate-900/70"],
+  [class~="bg-slate-900/80"],
+  [class~="bg-slate-900/85"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not(:hover),
+html:not(.dark) .fixed :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/80"],
+  [class~="bg-slate-900/85"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not(:hover) {
+  background-color: var(--bg-surface);
+}
+
+/* Keep non-hover-bg cards, buttons & links light on hover too (prevents hover:border-* flashing dark slate under dark text!) */
+html:not(.dark) main :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/50"],
+  [class~="bg-slate-900/60"],
+  [class~="bg-slate-900/62"],
+  [class~="bg-slate-900/65"],
+  [class~="bg-slate-900/68"],
+  [class~="bg-slate-900/70"],
+  [class~="bg-slate-900/80"],
+  [class~="bg-slate-900/85"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="hover:bg-"]):hover,
+html:not(.dark) .fixed :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/80"],
+  [class~="bg-slate-900/85"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="hover:bg-"]):hover {
+  background-color: var(--bg-surface);
+}
+
+html:not(.dark) main :is(
+  [class~="bg-slate-800"],
+  [class~="bg-slate-800/50"],
+  [class~="bg-slate-800/60"],
+  [class~="bg-slate-800/70"],
+  [class~="bg-slate-800/80"],
+  [class~="bg-slate-800/90"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not(:hover),
+html:not(.dark) main :is(
+  [class~="bg-slate-800"],
+  [class~="bg-slate-800/50"],
+  [class~="bg-slate-800/60"],
+  [class~="bg-slate-800/70"],
+  [class~="bg-slate-800/80"],
+  [class~="bg-slate-800/90"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="hover:bg-"]):hover,
+html:not(.dark) .fixed :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) :is(
+  [class~="bg-slate-800"],
+  [class~="bg-slate-800/50"],
+  [class~="bg-slate-800/60"],
+  [class~="bg-slate-800/70"],
+  [class~="bg-slate-800/80"],
+  [class~="bg-slate-800/90"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not(:hover) {
+  background-color: #f1f5f9;
+}
+
+/* Preserve readable light-gray hover tint for remapped slate-800/900 buttons using hover:bg-slate-700/800 without dark-on-dark invisibility */
+html:not(.dark) main :is(
+  button[class~="bg-slate-800"][class*="hover:bg-slate-700"],
+  button[class~="bg-slate-800/80"][class*="hover:bg-slate-700"],
+  a[class~="bg-slate-800"][class*="hover:bg-slate-700"],
+  button[class~="bg-slate-900"][class*="hover:bg-slate-800"],
+  a[class~="bg-slate-900"][class*="hover:bg-slate-800"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover,
+html:not(.dark) .fixed :is(
+  [class~="bg-slate-900"],
+  [class~="bg-slate-900/90"],
+  [class~="bg-slate-900/95"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) :is(
+  button[class~="bg-slate-800"][class*="hover:bg-slate-700"],
+  button[class~="bg-slate-800/80"][class*="hover:bg-slate-700"],
+  a[class~="bg-slate-800"][class*="hover:bg-slate-700"],
+  button[class~="bg-slate-900"][class*="hover:bg-slate-800"],
+  a[class~="bg-slate-900"][class*="hover:bg-slate-800"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover {
+  background-color: #e2e8f0;
+  color: #0f172a;
+}
+
+/* Ensure solid dark buttons like bg-[#0F172A] hover:bg-slate-800 keep crisp dark bg + white text on hover! */
+html:not(.dark) main :is(
+  button[class~="bg-[#0F172A]"],
+  a[class~="bg-[#0F172A]"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover,
+html:not(.dark) .fixed :is(
+  button[class~="bg-[#0F172A]"],
+  a[class~="bg-[#0F172A]"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover {
+  background-color: #1e293b;
+  color: #ffffff;
+}
+
+html:not(.dark) main :is([class~="border-slate-800"], [class~="border-slate-700"], [class~="border-slate-800/80"], [class~="border-slate-700/80"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *),
+html:not(.dark) .fixed :is([class~="border-slate-800"], [class~="border-slate-700"], [class~="border-slate-800/80"], [class~="border-slate-700/80"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) {
+  border-color: var(--border-subtle);
+}
+
+html:not(.dark) main .text-white:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="bg-[#0F172A]"]):not([class*="bg-[#0f172a]"]):not(button[class*="bg-purple"]):not(button[class*="bg-pink"]):not(button[class*="bg-rose"]):not(button[class*="bg-emerald"]):not(button[class*="bg-blue"]):not(button[class*="bg-indigo"]):not(button[class*="bg-amber"]):not(button[class*="bg-red"]):not(button[class*="bg-green"]):not(button[class*="bg-cyan"]):not(button[class*="bg-teal"]):not(button[class*="bg-gradient"]):not(a[class*="bg-gradient"]):not(a[class*="bg-purple"]):not(a[class*="bg-indigo"]):not(span[class*="bg-purple"]):not(span[class*="bg-rose"]):not(span[class*="bg-emerald"]):not(span[class*="bg-indigo"]):not(div[class*="bg-gradient"]):not(div[class*="bg-purple-600"]):not([class*="from-"] *),
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) .text-white:not([class*="bg-[#0F172A]"]):not([class*="bg-[#0f172a]"]):not(button[class*="bg-purple"]):not(button[class*="bg-pink"]):not(button[class*="bg-rose"]):not(button[class*="bg-emerald"]):not(button[class*="bg-indigo"]):not(button[class*="bg-blue"]):not(button[class*="bg-gradient"]) {
+  color: var(--text-primary);
+}
+
+html:not(.dark) main .text-slate-100:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="from-"] *),
+html:not(.dark) main .text-slate-200:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="from-"] *),
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) .text-slate-100,
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) .text-slate-200 {
+  color: var(--text-primary);
+}
+
+html:not(.dark) main .text-slate-300:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="from-"] *),
+html:not(.dark) main .text-slate-400:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="from-"] *),
+html:not(.dark) main .text-slate-500:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="from-"] *),
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) .text-slate-300,
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) .text-slate-400 {
+  color: var(--text-secondary);
+}
+
+/* Universal Light-Mode Hover Contrast Guard:
+   1) If an element has hover:text-white WITHOUT a solid colored/dark bg or hover:bg-*, keep crisp dark ink (#0F172A) on hover so text NEVER disappears on white cards. */
+html:not(.dark) main [class~="hover:text-white"]:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="bg-[#0F172A]"]):not([class*="bg-indigo-6"]):not([class*="bg-purple-6"]):not([class*="bg-rose-6"]):not([class*="bg-emerald-6"]):not([class*="bg-blue-6"]):not([class*="bg-pink-6"]):not([class*="bg-amber-6"]):not([class*="bg-red-6"]):not([class*="bg-green-6"]):not([class*="bg-cyan-6"]):not([class*="bg-teal-6"]):not([class*="bg-gradient"]):not([class*="hover:bg-indigo-"]):not([class*="hover:bg-purple-"]):not([class*="hover:bg-rose-"]):not([class*="hover:bg-emerald-"]):not([class*="hover:bg-blue-"]):not([class*="hover:bg-pink-"]):not([class*="hover:bg-amber-"]):not([class*="hover:bg-red-"]):not([class*="hover:bg-green-"]):not([class*="hover:bg-cyan-"]):not([class*="hover:bg-teal-"]):not([class*="hover:bg-slate-6"]):not([class*="hover:bg-slate-7"]):not([class*="hover:bg-slate-8"]):not([class*="hover:bg-slate-9"]):not([class*="hover:bg-black"]):hover,
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) [class~="hover:text-white"]:not([class*="bg-[#0F172A]"]):not([class*="bg-indigo-6"]):not([class*="bg-purple-6"]):not([class*="bg-rose-6"]):not([class*="bg-emerald-6"]):not([class*="bg-blue-6"]):not([class*="bg-pink-6"]):not([class*="bg-gradient"]):not([class*="hover:bg-indigo-"]):not([class*="hover:bg-purple-"]):not([class*="hover:bg-rose-"]):not([class*="hover:bg-emerald-"]):not([class*="hover:bg-blue-"]):not([class*="hover:bg-pink-"]):not([class*="hover:bg-slate-6"]):not([class*="hover:bg-slate-7"]):not([class*="hover:bg-slate-8"]):not([class*="hover:bg-slate-9"]):not([class*="hover:bg-black"]):hover {
+  color: #0f172a;
+}
+
+/* 2) If a button/link gets a solid dark or colored hover background in light mode, guarantee pure white text on hover. */
+html:not(.dark) main :is(
+  [class~="hover:bg-indigo-600"],
+  [class~="hover:bg-indigo-700"],
+  [class~="hover:bg-purple-600"],
+  [class~="hover:bg-purple-700"],
+  [class~="hover:bg-rose-600"],
+  [class~="hover:bg-rose-700"],
+  [class~="hover:bg-emerald-600"],
+  [class~="hover:bg-emerald-700"],
+  [class~="hover:bg-blue-600"],
+  [class~="hover:bg-blue-700"],
+  [class~="hover:bg-pink-600"],
+  [class~="hover:bg-pink-700"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover,
+html:not(.dark) .fixed :is(
+  [class~="hover:bg-indigo-600"],
+  [class~="hover:bg-indigo-700"],
+  [class~="hover:bg-purple-600"],
+  [class~="hover:bg-purple-700"],
+  [class~="hover:bg-rose-600"],
+  [class~="hover:bg-rose-700"],
+  [class~="hover:bg-emerald-600"],
+  [class~="hover:bg-emerald-700"],
+  [class~="hover:bg-blue-600"],
+  [class~="hover:bg-blue-700"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):hover {
+  color: #ffffff;
+}
+
+/* 3) Guarantee crisp dark readable hover ink for pale hover:text-*-200/300 utilities on light surfaces. */
+html:not(.dark) main :is(
+  [class~="hover:text-slate-100"],
+  [class~="hover:text-slate-200"],
+  [class~="hover:text-slate-300"],
+  [class~="hover:text-purple-200"],
+  [class~="hover:text-purple-300"],
+  [class~="hover:text-rose-200"],
+  [class~="hover:text-emerald-200"],
+  [class~="hover:text-blue-200"],
+  [class~="hover:text-blue-300"],
+  [class~="hover:text-pink-200"],
+  [class~="hover:text-amber-200"]
+):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([class*="hover:bg-indigo-"]):not([class*="hover:bg-purple-"]):not([class*="hover:bg-rose-"]):not([class*="hover:bg-emerald-"]):not([class*="hover:bg-blue-"]):not([class*="hover:bg-pink-"]):not([class*="hover:bg-slate-8"]):not([class*="hover:bg-slate-9"]):hover {
+  color: #0f172a;
+}
+
+html:not(.dark) main input:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *):not([type="checkbox"]):not([type="radio"]),
+html:not(.dark) main textarea:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *),
+html:not(.dark) main select:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *),
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) input:not([type="checkbox"]):not([type="radio"]),
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) textarea,
+html:not(.dark) .fixed :is([class~="bg-slate-900"], [class~="bg-slate-900/90"], [class~="bg-slate-900/95"]):not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) select {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
+}
+
+html:not(.dark) main input:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *)::placeholder,
+html:not(.dark) main textarea:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *)::placeholder {
+  color: #475569;
+  opacity: 1;
+}
+
+html:not(.dark) .premium-glass-card:not(.keep-dark):not(.keep-dark *):not(.dark):not(.dark *) {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 32px -18px rgba(15, 23, 42, 0.16);
+}
+
+/* Global Uploaded Brand Logo Framing & GPU-Only Animations (Strictly Clipped, Zero Bleed/Box/Halo) */
+.orio-logo-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .orio-logo-badge:hover {
+    transform: scale(1.035);
+  }
+}
+
+html:not(.dark) .orio-logo-badge {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+@keyframes orioLogoAmbient {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.94;
+  }
+  50% {
+    transform: translate3d(0, -1.5px, 0) scale(1.045);
+    opacity: 1;
+  }
+}
+
+@keyframes orioLogoCallAmbient {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(0.97);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate3d(0, -2px, 0) scale(1.07);
+    opacity: 1;
+  }
+}
+
+@keyframes orioLogoSheen {
+  0% {
+    transform: translate3d(-130%, 0, 0) skewX(-18deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.28;
+  }
+  55% {
+    opacity: 0.28;
+  }
+  100% {
+    transform: translate3d(260%, 0, 0) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+.orio-logo-ambient {
+  animation: orioLogoAmbient 4.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.orio-logo-call-ambient {
+  animation: orioLogoCallAmbient 1.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.orio-logo-sheen {
+  animation: orioLogoSheen 5.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-antigravity-bg,
+  .animate-antigravity-orb-a,
+  .animate-antigravity-orb-b,
+  .animate-antigravity-preview,
+  .animate-splash-ring,
+  .animate-splash-ring-reverse,
+  .animate-splash-core,
+  .animate-splash-shimmer,
+  .animate-splash-fade-up,
+  .animate-splash-glow,
+  .animate-splash-aurora-1,
+  .animate-splash-aurora-2,
+  .animate-splash-aurora-3,
+  .animate-splash-gradient-text,
+  .animate-splash-dot-1,
+  .animate-splash-dot-2,
+  .animate-splash-dot-3,
+  .animate-call-ring-a,
+  .animate-call-ring-b,
+  .animate-call-ring-c,
+  .animate-call-wave-bar,
+  .animate-call-wave-bar-2,
+  .animate-call-wave-bar-3,
+  .animate-call-dot,
+  .animate-call-dot-2,
+  .animate-call-dot-3,
+  .orio-logo-ambient,
+  .orio-logo-call-ambient,
+  .orio-logo-sheen {
+    animation: none !important;
+  }
+
+  .orio-logo-badge {
+    transition: none !important;
+  }
+
+  .orio-logo-badge:hover {
+    transform: none !important;
+  }
+}

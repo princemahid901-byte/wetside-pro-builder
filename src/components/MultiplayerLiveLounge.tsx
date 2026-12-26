@@ -422,14 +422,14 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Main Video Arena + Side Live Room Chat */}
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 flex-1 min-h-[560px]">
+      {/* Main Video Arena + Live Room Chat (Identical on PC & phone) */}
+      <div className="flex flex-col gap-3 flex-1 min-h-[340px] max-w-2xl mx-auto w-full">
         {/* Video Canvas Arena */}
-        <div className="lg:col-span-3 rounded-3xl bg-slate-950 border border-slate-800 p-3 sm:p-4 flex flex-col justify-between shadow-2xl relative overflow-hidden">
+        <div className="rounded-2xl bg-slate-950 border border-slate-800 p-2.5 flex flex-col justify-between shadow-2xl relative overflow-hidden">
           {/* Active Layout Rendering */}
           {layoutMode === 'grid' ? (
             /* Responsive Grid Layout for 5+ Participants */
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-3 flex-1 auto-rows-fr">
+            <div className="grid grid-cols-2 gap-2 flex-1 auto-rows-[minmax(120px,1fr)]">
               {participants.map((p) => {
                 const isSpotlighted = p.id === spotlightId;
                 return (
@@ -448,8 +448,8 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
                     {p.isLocal ? (
                       p.isCameraOff ? (
                         <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900">
-                          <img src={p.avatar} alt="" className="w-16 h-16 rounded-full border-2 border-purple-500 shadow-lg object-cover" />
-                          <span className="text-xs text-slate-400 mt-2">Camera is Off</span>
+                          <img src={p.avatar} alt="" className="w-12 h-12 rounded-full border-2 border-purple-500 shadow-lg object-cover" />
+                          <span className="text-[10px] text-slate-400 mt-1.5">Camera is Off</span>
                         </div>
                       ) : (
                         <video
@@ -471,8 +471,8 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
                       />
                     ) : (
                       <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900">
-                        <img src={p.avatar} alt="" className="w-16 h-16 rounded-full border-2 border-slate-700 shadow-lg object-cover" />
-                        <span className="text-xs text-slate-400 mt-2">{p.isCameraOff ? 'Camera Off' : 'Connecting feed...'}</span>
+                        <img src={p.avatar} alt="" className="w-12 h-12 rounded-full border-2 border-slate-700 shadow-lg object-cover" />
+                        <span className="text-[10px] text-slate-400 mt-1.5">{p.isCameraOff ? 'Camera Off' : 'Connecting feed...'}</span>
                       </div>
                     )}
 
@@ -526,13 +526,13 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
             </div>
           ) : (
             /* Spotlight Mode: Large main video + thumbnail strip below */
-            <div className="flex-1 flex flex-col gap-3 min-h-0">
-              <div className="flex-1 relative rounded-2xl overflow-hidden bg-slate-900 border-2 border-purple-500 shadow-xl min-h-[340px]">
+            <div className="flex-1 flex flex-col gap-2 min-h-0">
+              <div className="flex-1 relative rounded-xl overflow-hidden bg-slate-900 border-2 border-purple-500 shadow-xl min-h-[220px]">
                 {activeSpotlightParticipant.isLocal ? (
                   activeSpotlightParticipant.isCameraOff ? (
                     <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900">
-                      <img src={activeSpotlightParticipant.avatar} alt="" className="w-24 h-24 rounded-full border-2 border-purple-500 object-cover" />
-                      <span className="text-sm text-slate-300 mt-2">Camera is Off</span>
+                      <img src={activeSpotlightParticipant.avatar} alt="" className="w-16 h-16 rounded-full border-2 border-purple-500 object-cover" />
+                      <span className="text-xs text-slate-300 mt-2">Camera is Off</span>
                     </div>
                   ) : (
                     <video
@@ -577,7 +577,7 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
                   <button
                     key={p.id}
                     onClick={() => setSpotlightId(p.id)}
-                    className={`relative w-28 h-20 rounded-xl overflow-hidden shrink-0 border-2 transition-all ${
+                    className={`relative w-20 h-14 rounded-lg overflow-hidden shrink-0 border-2 transition-all ${
                       p.id === spotlightId ? 'border-purple-500 ring-2 ring-purple-500/40' : 'border-slate-800 hover:border-slate-700'
                     }`}
                   >
@@ -592,51 +592,47 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Smooth Controls Bar at the bottom */}
-          <div className="mt-4 pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+          {/* Smooth Controls Bar at the bottom (Identical on PC & phone) */}
+          <div className="mt-2.5 pt-2.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 onClick={toggleMic}
-                className={`p-3 rounded-2xl font-bold flex items-center gap-2 text-xs transition-all shadow-md ${
+                className={`p-2 rounded-xl font-bold flex items-center gap-1.5 text-xs transition-all shadow-md ${
                   isMuted ? 'bg-rose-600 text-white shadow-rose-600/30' : 'bg-slate-800 hover:bg-slate-700 text-white'
                 }`}
                 title={isMuted ? 'Unmute Microphone' : 'Mute Microphone'}
               >
                 {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4 text-emerald-400" />}
-                <span className="hidden sm:inline">{isMuted ? 'Muted' : 'Mic ON'}</span>
               </button>
 
               <button
                 onClick={toggleCamera}
-                className={`p-3 rounded-2xl font-bold flex items-center gap-2 text-xs transition-all shadow-md ${
+                className={`p-2 rounded-xl font-bold flex items-center gap-1.5 text-xs transition-all shadow-md ${
                   isCameraOff ? 'bg-rose-600 text-white shadow-rose-600/30' : 'bg-slate-800 hover:bg-slate-700 text-white'
                 }`}
                 title={isCameraOff ? 'Turn Camera ON' : 'Turn Camera OFF'}
               >
                 {isCameraOff ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4 text-purple-400" />}
-                <span className="hidden sm:inline">{isCameraOff ? 'Camera OFF' : 'Camera ON'}</span>
               </button>
 
               <button
                 onClick={toggleScreenShare}
-                className={`p-3 rounded-2xl font-bold flex items-center gap-2 text-xs transition-all shadow-md ${
+                className={`p-2 rounded-xl font-bold flex items-center gap-1.5 text-xs transition-all shadow-md ${
                   isScreenSharing ? 'bg-indigo-600 text-white shadow-indigo-600/30' : 'bg-slate-800 hover:bg-slate-700 text-white'
                 }`}
                 title="Share Screen"
               >
                 <MonitorUp className="w-4 h-4 text-indigo-400" />
-                <span className="hidden md:inline">{isScreenSharing ? 'Sharing' : 'Share Screen'}</span>
               </button>
 
               <button
                 onClick={toggleHandRaise}
-                className={`p-3 rounded-2xl font-bold flex items-center gap-2 text-xs transition-all shadow-md ${
+                className={`p-2 rounded-xl font-bold flex items-center gap-1.5 text-xs transition-all shadow-md ${
                   isHandRaised ? 'bg-amber-500 text-slate-950 shadow-amber-500/30 font-extrabold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                 }`}
                 title="Raise Hand"
               >
                 <Hand className="w-4 h-4" />
-                <span className="hidden md:inline">{isHandRaised ? 'Hand Raised' : 'Raise Hand'}</span>
               </button>
             </div>
 
@@ -703,9 +699,9 @@ export const MultiplayerLiveLounge: React.FC<Props> = ({
 
           {/* Tab Content */}
           {activeTab === 'chat' ? (
-            <div className="flex-1 flex flex-col justify-between min-h-[380px] mt-3">
+            <div className="flex-1 flex flex-col justify-between min-h-[240px] mt-2.5">
               {/* Messages Container */}
-              <div ref={chatScrollRef} className="space-y-2.5 overflow-y-auto max-h-[380px] pr-1 flex-1">
+              <div ref={chatScrollRef} className="space-y-2 overflow-y-auto max-h-[240px] pr-1 flex-1">
                 {chatMessages.map((msg) => (
                   <div key={msg.id} className="p-2.5 rounded-2xl bg-slate-950 border border-slate-800/80 space-y-1 text-xs">
                     <div className="flex items-center justify-between">
